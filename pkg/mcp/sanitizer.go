@@ -226,7 +226,7 @@ func (s *Sanitizer) scrubJSONValue(val *any) bool {
 	}
 }
 
-// ScrubSecrets applies Shield Shannon entropy redaction and vendor pattern scrubbing to tool output,
+// ScrubSecrets applies Shannon entropy redaction and vendor pattern scrubbing to tool output,
 // ensuring raw secrets (e.g. glpat-, ghp_, xoxb-, BEGIN OPENSSH PRIVATE KEY) are replaced with [REDACTED_SECRET].
 func (s *Sanitizer) ScrubSecrets(payload []byte) ([]byte, bool) {
 	trimmed := bytes.TrimSpace(payload)

@@ -26,7 +26,7 @@ func TestCompile_Heuristic(t *testing.T) {
 	}
 }
 
-func TestCompile_WithAIAndShieldRedaction(t *testing.T) {
+func TestCompile_WithAIAndSecretRedaction(t *testing.T) {
 	// Embedded secret in instruction should be redacted and not leaked
 	instruction := "Authorize agent with key AKIAIOSFODNN7EXAMPLE to read /var/log and run git"
 	res, err := Compile(context.Background(), instruction, true)

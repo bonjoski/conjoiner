@@ -82,7 +82,7 @@ func TestMCPShimCommand_PresenceAndManifestFlags(t *testing.T) {
 // 1. Workload identity minting with unique UUID JTI, SPIFFE subject, DPoP binding, and 30s TTL.
 // 2. Zero-Background-Authority hardware presence gating (unprompted background calls fail closed while locked).
 // 3. Workflow-bound scope attenuation (blocking unauthorized state mutations like MR approve).
-// 4. Outbound Shield finding secret sanitization ([REDACTED_SECRET]) and JTI trace injection.
+// 4. Outbound finding secret sanitization ([REDACTED_SECRET]) and JTI trace injection.
 // 5. Instant sub-minute JTI revocation (subsequent calls fail closed immediately).
 func TestEndToEndLifecycle_ZeroBackgroundWorkloadIdentityWorkflowScopeSanitizer(t *testing.T) {
 	tmpDir := t.TempDir()
@@ -205,7 +205,7 @@ func TestEndToEndLifecycle_ZeroBackgroundWorkloadIdentityWorkflowScopeSanitizer(
 		t.Fatalf("expected ErrCodeScopeDenied (-32002), got: %+v", approveErrResp.Error)
 	}
 
-	// Step 4: Authorized execution -> Outbound Shield Finding Secret Scrubbing & JTI trace injection
+	// Step 4: Authorized execution -> Outbound Finding Secret Scrubbing & JTI trace injection
 	serverIn.Reset()
 	clientOut.Reset()
 	if !shim.HandleInboundLine([]byte(scanCall), &serverIn, &clientOut) {

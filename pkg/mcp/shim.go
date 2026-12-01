@@ -511,7 +511,7 @@ func (s *TransportShim) Run(ctx context.Context, clientIn io.Reader, clientOut i
 		}
 	}()
 
-	// Goroutine 2: Server -> Client (Outbound tools/list filtering and Shield secret scrubbing)
+	// Goroutine 2: Server -> Client (Outbound tools/list filtering and secret scrubbing)
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -753,13 +753,13 @@ func (s *TransportShim) recordSIR(sessionID, toolName, dpopSig string, rawArgs j
 		argSlice = []string{string(rawArgs)}
 	}
 	intent := ledger.IntentRecord{
-		SessionID:      sessionID,
-		AgentIdentity:  agentID,
-		ToolName:       toolName,
-		Action:         "tools/call",
-		ArgumentDigest: ledger.ComputeArgumentDigest(toolName, "tools/call", "", argSlice),
-		DPoPSignature:  dpopSig,
-		Verdict:        verdict,
+		SessionID:       sessionID,
+		AgentIdentity:   agentID,
+		ToolName:        toolName,
+		Action:          "tools/call",
+		ArgumentDigest:  ledger.ComputeArgumentDigest(toolName, "tools/call", "", argSlice),
+		DPoPSignature:   dpopSig,
+		Verdict:         verdict,
 		RejectionReason: reason,
 	}
 
@@ -1557,4 +1557,3 @@ func extractToolCandidateScopes(toolName string) []attenuation.Scope {
 
 	return scopes
 }
-

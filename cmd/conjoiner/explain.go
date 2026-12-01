@@ -84,7 +84,7 @@ func runExplain(args []string, stdout, stderr io.Writer) int {
 			Summary:        "Deterministic MCP transport shim, manifest auditing, and in-app tool call wrapper",
 			RemediationCmd: "conjoiner mcp audit --manifest ./mcp.json",
 			WhyOneLiner:    "Separates probabilistic LLM tool selection from deterministic scope checks, secret scrubbing, and repo confinement.",
-			DeepWhy:        "Conjoiner protects MCP servers at two complementary layers: (1) local STDIO transport shim (`conjoiner mcp-shim`) enforcing DPoP tokens, hardware presence, and Shield secret scrubbing, and (2) in-process `aiboundary.WrapMCPToolCall` validating strict JSON schemas and BlastRadiusPolicy bounds inside your own Go MCP server.",
+			DeepWhy:        "Conjoiner protects MCP servers at two complementary layers: (1) local STDIO transport shim (`conjoiner mcp-shim`) enforcing DPoP tokens, hardware presence, and outbound secret scrubbing, and (2) in-process `aiboundary.WrapMCPToolCall` validating strict JSON schemas and BlastRadiusPolicy bounds inside your own Go MCP server.",
 			References:     []string{"OWASP-LLM06", "CWE-22", "docs/use-cases/02-in-app-ai-blast-radius-middleware.md"},
 			ExitCode:       0,
 		},

@@ -186,7 +186,7 @@ Commands:
               --require-hardware-presence  Enforce zero-background-authority hardware presence gate
               --workflow-manifest <path>   Path to workflow manifest JSON for scope attenuation
               --audit-log <path>           Path to append-only forensic audit log file
-              --scrub-secrets              Enable Shield secret finding scrubbing on outbound tool output (default: true)
+              --scrub-secrets              Enable outbound secret finding scrubbing on tool output (default: true)
               --token <jwt>                Signed Conjoiner TaskToken JWT
               --scope <scopes>             Comma-separated allowed scopes
   explain   Explain Conjoiner security concepts in UB-CLI-v2 format (dpop, scope, blast-radius, kill-switch, mcp) [--why] [--json]
@@ -660,7 +660,7 @@ func handleMandateCommand(args []string) {
 
 func handleMandateCompile(args []string) {
 	fs := flag.NewFlagSet("conjoiner mandate compile", flag.ExitOnError)
-	aiFlag := fs.Bool("ai", false, "Use Shield-protected AI inference to compile instructions into scopes")
+	aiFlag := fs.Bool("ai", false, "Use local sovereign AI inference to compile instructions into scopes")
 	ceilingFlag := fs.String("ceiling", "", "Comma-separated ceiling scopes bounding compiled output")
 	jsonFlag := fs.Bool("json", false, "Output compiled capability scopes as JSON")
 	_ = fs.Parse(args)
@@ -702,7 +702,7 @@ func handleMandateCompile(args []string) {
 		fmt.Printf("  - %s\n", s)
 	}
 	if res.Advisory != "" {
-		fmt.Println("\n[Shield Protected AI Advisory]")
+		fmt.Println("\n[Local Redacted AI Advisory]")
 		fmt.Println(res.Advisory)
 	}
 }
@@ -712,8 +712,8 @@ func handleMCPShimCommand(args []string) {
 	shimCmd := flag.NewFlagSet("mcp-shim", flag.ExitOnError)
 	scopeFlag := shimCmd.String("scope", "", "Comma-separated allowed scopes (or set CONJOINER_SCOPES)")
 	tokenFlag := shimCmd.String("token", "", "Signed Conjoiner TaskToken JWT (or set CONJOINER_TOKEN)")
-	noRedactFlag := shimCmd.Bool("no-redact", false, "Disable Shield secret output redaction")
-	scrubSecretsFlag := shimCmd.Bool("scrub-secrets", true, "Enable Shield secret finding scrubbing on outbound tool output (default: true)")
+	noRedactFlag := shimCmd.Bool("no-redact", false, "Disable outbound secret output redaction")
+	scrubSecretsFlag := shimCmd.Bool("scrub-secrets", true, "Enable outbound secret finding scrubbing on tool output (default: true)")
 	requirePresenceFlag := shimCmd.Bool("require-hardware-presence", false, "Enforce zero-background-authority hardware presence gate")
 	manifestFlag := shimCmd.String("workflow-manifest", "", "Path to workflow manifest JSON for scope attenuation")
 	enforceManifestFlag := shimCmd.Bool("enforce-workflow-manifest", false, "Fail closed if workflow manifest is missing")
@@ -755,7 +755,7 @@ func handleMCPShimCommand(args []string) {
 		fmt.Fprintln(os.Stderr, "  --require-hardware-presence  Enforce zero-background-authority hardware presence gate")
 		fmt.Fprintln(os.Stderr, "  --workflow-manifest <path>   Path to workflow manifest JSON for scope attenuation")
 		fmt.Fprintln(os.Stderr, "  --audit-log <path>           Path to append-only forensic audit log file")
-		fmt.Fprintln(os.Stderr, "  --scrub-secrets              Enable Shield secret finding scrubbing on outbound tool output (default: true)")
+		fmt.Fprintln(os.Stderr, "  --scrub-secrets              Enable outbound secret finding scrubbing on tool output (default: true)")
 		fmt.Fprintln(os.Stderr, "  --token <jwt>                Signed Conjoiner TaskToken JWT")
 		fmt.Fprintln(os.Stderr, "  --scope <scopes>             Comma-separated allowed scopes")
 		os.Exit(1)

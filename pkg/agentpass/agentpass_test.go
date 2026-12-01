@@ -30,7 +30,7 @@ func TestIssueRootPass_Success(t *testing.T) {
 		HumanSupervisor: "benskolmoski@bonjo.dev",
 		Scope:           []string{"repo:read", "repo:write", "git:commit"},
 		SessionID:       "sess-test-123",
-		WorktreePath:    "/Users/benskolmoski/code/spanreed",
+		WorktreePath:    "/tmp/workspace/conjoiner",
 		DPoPThumbprint:  "jkt_test_thumbprint_987",
 		RequireHardware: true,
 		Lifetime:        2 * time.Hour,
