@@ -1,0 +1,92 @@
+{
+  "$schema": "https://bonjoski.dev/schemas/ppms-v1.json",
+  "manifest_version": "1.0",
+  "epvp_version": "1.0",
+  "tool": "conjoiner",
+  "display_name": "Conjoiner Deterministic Agentic IAM & Capability Gateway",
+  "version": "0.4.5",
+  "description": "NIST SP 800-207A agentic IAM gateway with Ed25519 DPoP proofs, monotonic capability attenuation, and instant revocation.",
+  "category": "identity_and_secrets",
+  "documentation_url": "https://github.com/bonjoski/conjoiner/blob/main/README.md",
+  "schema": {
+    "type": "object",
+    "required": ["dpop_required", "monotonic_attenuation"],
+    "additionalProperties": false,
+    "properties": {
+      "nist_tenets_enforced": {
+        "type": "boolean",
+        "default": true,
+        "description": "Enforce NIST SP 800-207A zero-trust agentic IAM tenets",
+        "merge_strategy": "fail_closed_or",
+        "ui": { "widget": "checkbox", "label": "Enforce NIST Tenets" }
+      },
+      "allowed_mcp_tools": {
+        "type": "array",
+        "items": { "type": "string" },
+        "default": ["read_file", "git_status", "run_command"],
+        "description": "Explicitly permitted MCP tools for delegated agent sessions",
+        "merge_strategy": "union",
+        "ui": { "widget": "tag_list", "label": "Allowed MCP Tools" }
+      },
+      "monotonic_attenuation": {
+        "type": "boolean",
+        "default": true,
+        "description": "Require child capability tokens to strictly attenuate parent permissions",
+        "merge_strategy": "fail_closed_or",
+        "ui": { "widget": "checkbox", "label": "Monotonic Attenuation" }
+      },
+      "max_token_ttl_seconds": {
+        "type": "integer",
+        "minimum": 5,
+        "maximum": 3600,
+        "default": 30,
+        "description": "Maximum capability token TTL in seconds",
+        "merge_strategy": "min",
+        "ui": { "widget": "number", "label": "Max Token TTL (s)" }
+      },
+      "dpop_required": {
+        "type": "boolean",
+        "default": true,
+        "description": "Require Ed25519 DPoP nonces on every tool authorization request",
+        "merge_strategy": "fail_closed_or",
+        "ui": { "widget": "checkbox", "label": "DPoP Required" }
+      },
+      "max_delegation_depth": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 10,
+        "default": 3,
+        "description": "Maximum subagent delegation chain depth",
+        "merge_strategy": "min",
+        "ui": { "widget": "number", "label": "Max Delegation Depth" }
+      },
+      "instant_revocation_bus": {
+        "type": "boolean",
+        "default": true,
+        "description": "Enable instant capability revocation via local UDS bus",
+        "merge_strategy": "fail_closed_or",
+        "ui": { "widget": "checkbox", "label": "Instant Revocation Bus" }
+      },
+      "allowed_target_audiences": {
+        "type": "array",
+        "items": { "type": "string" },
+        "default": ["https://api.bonjo.dev", "fabrial-control-plane"],
+        "description": "Permitted token audience URIs",
+        "merge_strategy": "intersection",
+        "ui": { "widget": "tag_list", "label": "Allowed Target Audiences" }
+      }
+    }
+  },
+  "defaults": {
+    "baseline": {
+      "nist_tenets_enforced": true,
+      "allowed_mcp_tools": ["read_file", "git_status", "run_command"],
+      "monotonic_attenuation": true,
+      "max_token_ttl_seconds": 30,
+      "dpop_required": true,
+      "max_delegation_depth": 3,
+      "instant_revocation_bus": true,
+      "allowed_target_audiences": ["https://api.bonjo.dev", "fabrial-control-plane"]
+    }
+  }
+}

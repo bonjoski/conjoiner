@@ -125,6 +125,8 @@ func main() {
 		handleMCPShimCommand(os.Args[2:])
 	case "explain":
 		handleExplainCommand(os.Args[2:])
+	case "policy":
+		os.Exit(runPolicy(os.Args[2:]))
 	case "status":
 		handleStatusCommand(os.Args[2:])
 	case "version", "--version", "-v":

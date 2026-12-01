@@ -163,3 +163,17 @@ soulcaster verify --attestation conjoiner.intoto.jsonl bin/conjoiner
 ```bash
 go test -v ./...
 ```
+
+---
+
+## Policy Manifest (`PPMS v1`) & Delegated Validation (`EPVP v1`)
+
+Inspect `conjoiner`'s canonical JSON policy manifest ([`policy.manifest.json`](policy.manifest.json)) or validate policy blocks fail-closed over `stdin` (zero `argv` secret leakage, zero interactive prompts):
+
+```bash
+# Emit canonical PPMS v1 policy manifest JSON
+conjoiner policy manifest
+
+# Validate an EPVP v1 policy envelope via stdin (exits 0 if valid, 1 if invalid)
+echo '{"protocol_version":"1.0","tool":"conjoiner","policy":{"dpop_required":true,"monotonic_attenuation":true,"max_token_ttl_seconds":30}}' | conjoiner policy validate --stdin
+```
