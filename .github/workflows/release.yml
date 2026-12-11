@@ -7,19 +7,23 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
-  id-token: write
-  attestations: write
+  contents: read
 
 jobs:
   paved-road-release:
-    uses: bonjoski/.github/.github/workflows/paved-road-release.yml@5c95f5f0b0d71a7bf076439e523fd52a61128d25
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    uses: bonjoski/.github/.github/workflows/paved-road-release.yml@221990f7fede186eea2d1a017372e8cd476cf1eb
     with:
+      kit_ref: "221990f7fede186eea2d1a017372e8cd476cf1eb"
       build_command: "go build -trimpath -o dist/conjoiner-linux-amd64 ./cmd/conjoiner"
       artifact_path: "dist/conjoiner-linux-amd64"
       provenance_path: "dist/conjoiner-linux-amd64.intoto.jsonl"
-      sbom_path: "dist/conjoiner.cdx.json"
+      sbom_path: "dist/conjoiner.sbom.cdx.json"
       go_version: "1.27"
       verify_git_signature: true
       enable_cosign: true
+      enable_github_attestation: true
       publish_github_release: true
