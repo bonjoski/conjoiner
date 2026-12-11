@@ -56,7 +56,8 @@ func NewMemoryRevocationStore() *MemoryRevocationStore {
 }
 
 func (s *MemoryRevocationStore) getShard(key string) *revocationShard {
-	return &s.shards[fnv32aShard(key)]
+	_, idx := digestReplayKey(key)
+	return &s.shards[idx]
 }
 
 // Revoke records a specific JTI as revoked until expiresAt.

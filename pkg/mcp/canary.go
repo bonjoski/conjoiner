@@ -30,7 +30,8 @@ type airlockCanaryDescriptor struct {
 	CanaryID    string `json:"canary_id"`
 	Kind        string `json:"kind"`
 	Prefix      string `json:"prefix"`
-	ValueSHA256 string `json:"value_sha256"`
+	ValueSHA512 string `json:"value_sha512,omitempty"`
+	ValueSHA256 string `json:"value_sha256,omitempty"`
 	Token       string `json:"token"`
 	PlantedRel  string `json:"planted_rel"`
 }
@@ -47,6 +48,7 @@ type CanaryMatch struct {
 	CanaryID    string
 	Kind        string
 	SessionID   string
+	ValueSHA512 string
 	ValueSHA256 string
 	Encoding    string
 }
@@ -56,6 +58,7 @@ type canaryPattern struct {
 	canaryID    string
 	kind        string
 	sessionID   string
+	valueSHA512 string
 	valueSHA256 string
 	encoding    string
 }
@@ -104,11 +107,19 @@ func LoadCanaryGuard(manifestPath, argusSocketPath string) (*CanaryGuard, error)
 		return nil, fmt.Errorf("%w: file %s", ErrCanaryManifestSymlink, cleaned)
 	}
 
-	f, err := root.Open(base)
+	f, err := root.OpenFile(base, os.O_RDONLY|openNoFollowFlag, 0)
 	if err != nil {
 		return nil, fmt.Errorf("mcp: failed opening canary manifest: %w", err)
 	}
 	defer func() { _ = f.Close() }()
+
+	fdInfo, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("mcp: failed stat canary manifest fd: %w", err)
+	}
+	if !fdInfo.Mode().IsRegular() || !os.SameFile(fi, fdInfo) {
+		return nil, fmt.Errorf("%w: file identity changed %s", ErrCanaryManifestSymlink, cleaned)
+	}
 
 	raw, err := io.ReadAll(io.LimitReader(f, maxCanaryManifestBytes+1))
 	if err != nil {
@@ -139,6 +150,7 @@ func LoadCanaryGuard(manifestPath, argusSocketPath string) (*CanaryGuard, error)
 			canaryID:    d.CanaryID,
 			kind:        d.Kind,
 			sessionID:   sessID,
+			valueSHA512: d.ValueSHA512,
 			valueSHA256: d.ValueSHA256,
 			encoding:    enc,
 		})
@@ -183,6 +195,7 @@ func (g *CanaryGuard) Match(payload []byte) (CanaryMatch, bool) {
 				CanaryID:    pat.canaryID,
 				Kind:        pat.kind,
 				SessionID:   pat.sessionID,
+				ValueSHA512: pat.valueSHA512,
 				ValueSHA256: pat.valueSHA256,
 				Encoding:    pat.encoding,
 			}, true
@@ -196,6 +209,7 @@ func (g *CanaryGuard) Match(payload []byte) (CanaryMatch, bool) {
 					CanaryID:    pat.canaryID,
 					Kind:        pat.kind,
 					SessionID:   pat.sessionID,
+					ValueSHA512: pat.valueSHA512,
 					ValueSHA256: pat.valueSHA256,
 					Encoding:    pat.encoding,
 				}, true
@@ -269,6 +283,7 @@ func (g *CanaryGuard) EmitArgusAlert(match CanaryMatch, toolName string) {
 			"canary_id":    match.CanaryID,
 			"kind":         match.Kind,
 			"session_id":   match.SessionID,
+			"value_sha512": match.ValueSHA512,
 			"value_sha256": match.ValueSHA256,
 			"encoding":     match.Encoding,
 		},

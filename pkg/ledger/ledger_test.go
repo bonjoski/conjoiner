@@ -2,8 +2,7 @@ package ledger
 
 import (
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
+	"crypto/mldsa"
 	"errors"
 	"os"
 	"testing"
@@ -11,10 +10,11 @@ import (
 )
 
 func TestReceiptSigningAndVerification(t *testing.T) {
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	priv, err := mldsa.GenerateKey(mldsa.MLDSA87())
 	if err != nil {
 		t.Fatalf("failed generating key: %v", err)
 	}
+	pub := priv.PublicKey()
 
 	r := &SignedIntentReceipt{
 		ReceiptID:        GenerateUUID(),
@@ -50,10 +50,11 @@ func TestReceiptSigningAndVerification(t *testing.T) {
 }
 
 func TestCryptographicRejectionProof(t *testing.T) {
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	priv, err := mldsa.GenerateKey(mldsa.MLDSA87())
 	if err != nil {
 		t.Fatalf("failed generating key: %v", err)
 	}
+	pub := priv.PublicKey()
 
 	r := &SignedIntentReceipt{
 		ReceiptID:        GenerateUUID(),
@@ -205,7 +206,8 @@ func TestLedgerEnginePersistenceAndRecovery(t *testing.T) {
 	}
 	defer os.RemoveAll(tmpDir)
 
-	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	priv, _ := mldsa.GenerateKey(mldsa.MLDSA87())
+	pub := priv.PublicKey()
 	sessionID := "session-persist-01"
 
 	// Stage 1: write 2 receipts and close engine

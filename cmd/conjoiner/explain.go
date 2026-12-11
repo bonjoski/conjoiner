@@ -41,10 +41,10 @@ func runExplain(args []string, stdout, stderr io.Writer) int {
 		"dpop": {
 			Tool:           "conjoiner",
 			Code:           "CONJOINER_EXPLAIN_DPOP",
-			Summary:        "RFC 9449 Demonstrating Proof-of-Possession (Ed25519 key-bound short-lived tokens)",
+			Summary:        "RFC 9449 Demonstrating Proof-of-Possession (ML-DSA-87 key-bound short-lived tokens)",
 			RemediationCmd: "conjoiner dpop keygen",
-			WhyOneLiner:    "Binds every 30s agent task token to an ephemeral Ed25519 keypair so stolen tokens cannot be replayed.",
-			DeepWhy:        "Standard bearer tokens can be copied from logs or environment variables and reused anywhere. Conjoiner binds token.cnf.jkt to the agent's ephemeral Ed25519 DPoP keypair and enforces single-use JTI replay protection per RFC 9449 and NIST SP 800-207A.",
+			WhyOneLiner:    "Binds every 30s agent task token to an ephemeral FIPS 204 ML-DSA-87 keypair so stolen tokens cannot be replayed.",
+			DeepWhy:        "Standard bearer tokens can be copied from logs or environment variables and reused anywhere. Conjoiner binds token.cnf.jkt (SHA-512 JWK thumbprint) to the agent's ephemeral ML-DSA-87 DPoP keypair and enforces single-use SHA-512 JTI replay protection per RFC 9449, CNSA 2.0, and NIST SP 800-207A.",
 			References:     []string{"RFC-9449", "RFC-8693", "docs/use-cases/01-ephemeral-dpop-delegation.md"},
 			ExitCode:       0,
 		},

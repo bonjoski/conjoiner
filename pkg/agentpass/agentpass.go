@@ -1,7 +1,7 @@
 package agentpass
 
 import (
-	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/base64"
@@ -43,12 +43,14 @@ const (
 	DefaultMaxDepth = 3
 	// DefaultToolTokenTTL is the lifetime of minted single-tool execution tokens (30 seconds).
 	DefaultToolTokenTTL = 30 * time.Second
+	// MaxAgentPassBytes enforces a strict 16 KiB cap on compact ML-DSA-87 AgentPass tokens.
+	MaxAgentPassBytes = 16 * 1024
 )
 
 // AgentPassHeader defines the compact JWS header.
 type AgentPassHeader struct {
 	Typ string `json:"typ"` // "agentpass+jwt"
-	Alg string `json:"alg"` // "EdDSA"
+	Alg string `json:"alg"` // "ML-DSA-87"
 }
 
 // AgentPass represents an accountable, human-supervised capability pass for autonomous agents.
@@ -63,7 +65,7 @@ type AgentPass struct {
 	DelegationDepth int      `json:"delegation_depth"`         // Current delegation tier (0 = root)
 	MaxDepth        int      `json:"max_depth"`                // Max allowed delegation depth
 	WorktreePath    string   `json:"worktree_path,omitempty"`  // Bound workspace worktree
-	DPoPThumbprint  string   `json:"dpop_jkt"`                 // Bound RFC 7638 Ed25519 thumbprint
+	DPoPThumbprint  string   `json:"dpop_jkt"`                 // Bound SHA-512 ML-DSA-87 AKP JWK thumbprint
 	RequireHardware bool     `json:"require_hardware"`         // Whether high-risk actions require Locksmith presence
 	IssuedAt        int64    `json:"iat"`                      // Issued at Unix timestamp
 	ExpiresAt       int64    `json:"exp"`                      // Expires at Unix timestamp
@@ -88,11 +90,18 @@ func (p *AgentPass) VerifyDPoPBinding(expectedThumbprint string) bool {
 	return subtle.ConstantTimeCompare([]byte(p.DPoPThumbprint), []byte(expectedThumbprint)) == 1
 }
 
-// Sign serializes and cryptographically signs the AgentPass using the broker's Ed25519 key.
-func (p *AgentPass) Sign(brokerPrivKey ed25519.PrivateKey) (string, error) {
+// Sign serializes and cryptographically signs the AgentPass using the broker's ML-DSA-87 key.
+func (p *AgentPass) Sign(brokerPrivKey *mldsa.PrivateKey) (string, error) {
+	if brokerPrivKey == nil {
+		return "", errors.New("broker private key is required")
+	}
+	if brokerPrivKey.PublicKey().Parameters() != mldsa.MLDSA87() {
+		return "", token.ErrUnsupportedAlgorithm
+	}
+
 	header := AgentPassHeader{
 		Typ: "agentpass+jwt",
-		Alg: "EdDSA",
+		Alg: token.MLDSA87Algorithm,
 	}
 
 	headerJSON, err := json.Marshal(header)
@@ -109,14 +118,30 @@ func (p *AgentPass) Sign(brokerPrivKey ed25519.PrivateKey) (string, error) {
 	payloadB64 := base64.RawURLEncoding.EncodeToString(payloadJSON)
 
 	signingInput := headerB64 + "." + payloadB64
-	signature := ed25519.Sign(brokerPrivKey, []byte(signingInput))
+	signature, err := brokerPrivKey.Sign(nil, []byte(signingInput), nil)
+	if err != nil {
+		return "", fmt.Errorf("failed signing agentpass with ML-DSA-87: %w", err)
+	}
 	sigB64 := base64.RawURLEncoding.EncodeToString(signature)
 
 	return signingInput + "." + sigB64, nil
 }
 
-// Verify verifies the compact JWS string, signature, and expiration.
-func Verify(passToken string, brokerPubKey ed25519.PublicKey, now time.Time) (*AgentPass, error) {
+// Verify verifies the compact JWS string, ML-DSA-87 signature, and expiration.
+func Verify(passToken string, brokerPubKey *mldsa.PublicKey, now time.Time) (*AgentPass, error) {
+	if len(passToken) > MaxAgentPassBytes {
+		return nil, fmt.Errorf("%w: token exceeds %d byte cap", ErrMalformedPass, MaxAgentPassBytes)
+	}
+	if strings.ContainsAny(passToken, "\r\n") {
+		return nil, fmt.Errorf("%w: token contains line breaks", ErrMalformedPass)
+	}
+	if brokerPubKey == nil {
+		return nil, ErrInvalidPassSignature
+	}
+	if brokerPubKey.Parameters() != mldsa.MLDSA87() {
+		return nil, ErrInvalidPassSignature
+	}
+
 	parts := strings.Split(passToken, ".")
 	if len(parts) != 3 {
 		return nil, ErrMalformedPass
@@ -132,7 +157,7 @@ func Verify(passToken string, brokerPubKey ed25519.PublicKey, now time.Time) (*A
 		return nil, fmt.Errorf("%w: invalid header json: %v", ErrMalformedPass, err)
 	}
 
-	if header.Typ != "agentpass+jwt" || header.Alg != "EdDSA" {
+	if header.Typ != "agentpass+jwt" || header.Alg != token.MLDSA87Algorithm {
 		return nil, fmt.Errorf("%w: unsupported header parameters", ErrMalformedPass)
 	}
 
@@ -140,9 +165,12 @@ func Verify(passToken string, brokerPubKey ed25519.PublicKey, now time.Time) (*A
 	if err != nil {
 		return nil, fmt.Errorf("%w: invalid signature base64: %v", ErrMalformedPass, err)
 	}
+	if len(sigBytes) != token.MLDSA87SignatureSize {
+		return nil, ErrInvalidPassSignature
+	}
 
 	signingInput := parts[0] + "." + parts[1]
-	if !ed25519.Verify(brokerPubKey, []byte(signingInput), sigBytes) {
+	if err := mldsa.Verify(brokerPubKey, []byte(signingInput), sigBytes, nil); err != nil {
 		return nil, ErrInvalidPassSignature
 	}
 
@@ -182,7 +210,7 @@ type IssueOptions struct {
 }
 
 // IssueRootPass creates and signs a new root AgentPass tied to an accountable human supervisor.
-func IssueRootPass(opts IssueOptions, brokerPrivKey ed25519.PrivateKey, now time.Time) (*AgentPass, string, error) {
+func IssueRootPass(opts IssueOptions, brokerPrivKey *mldsa.PrivateKey, now time.Time) (*AgentPass, string, error) {
 	if strings.TrimSpace(opts.HumanSupervisor) == "" {
 		return nil, "", ErrUnauthorizedSupervisor
 	}
@@ -267,7 +295,7 @@ type AttenuateOptions struct {
 // AttenuatePass derives a strictly subsetted, attenuated AgentPass for a child subagent.
 // It mathematically enforces ChildScope = ParentScope ∩ RequestedScope.
 // If any requested scope expands privileges beyond the parent pass, it strictly rejects.
-func AttenuatePass(parent *AgentPass, opts AttenuateOptions, brokerPrivKey ed25519.PrivateKey, now time.Time) (*AgentPass, string, error) {
+func AttenuatePass(parent *AgentPass, opts AttenuateOptions, brokerPrivKey *mldsa.PrivateKey, now time.Time) (*AgentPass, string, error) {
 	if parent.IsExpired(now) {
 		return nil, "", ErrExpiredPass
 	}
@@ -355,7 +383,7 @@ func (p *AgentPass) Permits(toolAction string) (bool, error) {
 }
 
 // MintToolToken issues a 30-second single-tool execution TaskToken for an authenticated AgentPass.
-func MintToolToken(pass *AgentPass, toolAction string, brokerPrivKey ed25519.PrivateKey, now time.Time) (*token.TaskToken, string, error) {
+func MintToolToken(pass *AgentPass, toolAction string, brokerPrivKey *mldsa.PrivateKey, now time.Time) (*token.TaskToken, string, error) {
 	if pass.IsExpired(now) {
 		return nil, "", ErrExpiredPass
 	}

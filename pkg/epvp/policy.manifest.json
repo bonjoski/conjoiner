@@ -4,8 +4,8 @@
   "epvp_version": "1.0",
   "tool": "conjoiner",
   "display_name": "Conjoiner Deterministic Agentic IAM & Capability Gateway",
-  "version": "0.4.5",
-  "description": "NIST SP 800-207A agentic IAM gateway with Ed25519 DPoP proofs, monotonic capability attenuation, and instant revocation.",
+  "version": "0.5.0",
+  "description": "NIST SP 800-207A agentic IAM gateway with FIPS 204 ML-DSA-87 DPoP proofs, monotonic capability attenuation, and instant revocation.",
   "category": "identity_and_secrets",
   "documentation_url": "https://github.com/bonjoski/conjoiner/blob/main/README.md",
   "schema": {
@@ -47,7 +47,7 @@
       "dpop_required": {
         "type": "boolean",
         "default": true,
-        "description": "Require Ed25519 DPoP nonces on every tool authorization request",
+        "description": "Require ML-DSA-87 DPoP nonces on every tool authorization request",
         "merge_strategy": "fail_closed_or",
         "ui": { "widget": "checkbox", "label": "DPoP Required" }
       },

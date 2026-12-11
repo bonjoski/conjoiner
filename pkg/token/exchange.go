@@ -2,8 +2,7 @@ package token
 
 import (
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
+	"crypto/mldsa"
 	"errors"
 	"fmt"
 	"strings"
@@ -56,11 +55,12 @@ type TokenExchangeResponse struct {
 	Scope           string `json:"scope"`
 }
 
-// TokenBroker manages root token issuance and RFC 8693 Token Exchange with DPoP binding.
+// TokenBroker manages root token issuance and RFC 8693 Token Exchange with ML-DSA-87 DPoP binding.
 type TokenBroker struct {
-	brokerPrivKey ed25519.PrivateKey
-	brokerPubKey  ed25519.PublicKey
+	brokerPrivKey *mldsa.PrivateKey
+	brokerPubKey  *mldsa.PublicKey
 	replayCache   ReplayCache
+	keyResolver   DPoPKeyResolver
 	issuer        string
 	exchangeURI   string
 	defaultTTL    time.Duration
@@ -68,9 +68,10 @@ type TokenBroker struct {
 
 // BrokerConfig holds configuration options for TokenBroker.
 type BrokerConfig struct {
-	PrivateKey  ed25519.PrivateKey
-	PublicKey   ed25519.PublicKey
+	PrivateKey  *mldsa.PrivateKey
+	PublicKey   *mldsa.PublicKey
 	ReplayCache ReplayCache
+	KeyResolver DPoPKeyResolver
 	Issuer      string
 	ExchangeURI string
 	DefaultTTL  time.Duration
@@ -79,12 +80,18 @@ type BrokerConfig struct {
 // NewTokenBroker initializes a new TokenBroker instance.
 func NewTokenBroker(cfg BrokerConfig) (*TokenBroker, error) {
 	if cfg.PrivateKey == nil || cfg.PublicKey == nil {
-		pub, priv, err := ed25519.GenerateKey(rand.Reader)
+		priv, err := mldsa.GenerateKey(mldsa.MLDSA87())
 		if err != nil {
-			return nil, fmt.Errorf("failed to generate broker root key: %w", err)
+			return nil, fmt.Errorf("failed to generate ML-DSA-87 broker root key: %w", err)
 		}
-		cfg.PublicKey = pub
 		cfg.PrivateKey = priv
+		cfg.PublicKey = priv.PublicKey()
+	}
+	if cfg.PrivateKey.PublicKey().Parameters() != mldsa.MLDSA87() {
+		return nil, fmt.Errorf("%w: broker private key must be ML-DSA-87", ErrUnsupportedAlgorithm)
+	}
+	if cfg.PublicKey.Parameters() != mldsa.MLDSA87() {
+		return nil, fmt.Errorf("%w: broker public key must be ML-DSA-87", ErrUnsupportedAlgorithm)
 	}
 
 	if cfg.ReplayCache == nil {
@@ -103,19 +110,20 @@ func NewTokenBroker(cfg BrokerConfig) (*TokenBroker, error) {
 		brokerPrivKey: cfg.PrivateKey,
 		brokerPubKey:  cfg.PublicKey,
 		replayCache:   cfg.ReplayCache,
+		keyResolver:   cfg.KeyResolver,
 		issuer:        cfg.Issuer,
 		exchangeURI:   strings.TrimSpace(cfg.ExchangeURI),
 		defaultTTL:    cfg.DefaultTTL,
 	}, nil
 }
 
-// PublicKey returns the broker's public key for signature verification.
-func (b *TokenBroker) PublicKey() ed25519.PublicKey {
+// PublicKey returns the broker's ML-DSA-87 public key for signature verification.
+func (b *TokenBroker) PublicKey() *mldsa.PublicKey {
 	return b.brokerPubKey
 }
 
-// PrivateKey returns the broker's private key for signing.
-func (b *TokenBroker) PrivateKey() ed25519.PrivateKey {
+// PrivateKey returns the broker's ML-DSA-87 private key for signing.
+func (b *TokenBroker) PrivateKey() *mldsa.PrivateKey {
 	return b.brokerPrivKey
 }
 
@@ -232,15 +240,17 @@ func (b *TokenBroker) ExchangeToken(ctx context.Context, req TokenExchangeReques
 		expectedURI = DefaultExchangeURI
 	}
 
-	// 2. Validate DPoP proof presented by the requesting sub-agent
-	dpopPayload, dpopJWK, err := ValidateProof(
+	// 2. Validate DPoP proof presented by the requesting sub-agent (full JWK or kid-compact)
+	dpopPayload, dpopJWK, err := ValidateProofWithKeyResolver(
 		req.DPoPProof,
 		"POST",
 		expectedURI,
 		"", // Child proof binds the new child key; if ATH is supplied, checked below on self-attenuation
+		"",
 		30*time.Second,
 		b.replayCache,
 		now,
+		b.keyResolver,
 	)
 	if err != nil {
 		return nil, nil, fmt.Errorf("dpop proof verification failed: %w", err)
@@ -257,14 +267,16 @@ func (b *TokenBroker) ExchangeToken(ctx context.Context, req TokenExchangeReques
 	// 4. Enforce Proof-of-Possession of parent token's bound DPoP key (CNJ-02)
 	if parentToken.CNF.JKT != "" {
 		if req.ParentDPoPProof != "" {
-			_, parentJWK, err := ValidateProof(
+			_, parentJWK, err := ValidateProofWithKeyResolver(
 				req.ParentDPoPProof,
 				"POST",
 				expectedURI,
 				req.SubjectToken, // Require RFC 9449 ath binding to SubjectToken
+				"",
 				30*time.Second,
 				b.replayCache,
 				now,
+				b.keyResolver,
 			)
 			if err != nil {
 				return nil, nil, fmt.Errorf("parent dpop proof verification failed: %w", err)

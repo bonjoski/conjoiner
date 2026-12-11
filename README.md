@@ -18,7 +18,7 @@
 
 ### Key Capabilities:
 - **IETF RFC 8693 Token Exchange:** Exchanges parent agent identity for short-lived, task-bound child tokens.
-- **IETF RFC 9449 DPoP (Demonstrating Proof-of-Possession):** Binds ephemeral tokens to agent-generated Ed25519 keypairs, neutralizing bearer token theft and replay attacks.
+- **IETF RFC 9449 DPoP (Demonstrating Proof-of-Possession, CNSA 2.0):** Binds ephemeral tokens to agent-generated FIPS 204 **ML-DSA-87** keypairs (supporting both full AKP JWK and `kid`-compact `~6.4 KiB` proofs with a strict `16 KiB` header cap and `SHA-512` JTI replay digests), neutralizing bearer token theft and replay attacks.
 - **Ephemeral Lifespans (NIST Tenet #3):** Strict default 30-second TTL (configurable up to 60-second policy ceiling).
 - **Cryptographic Scope Attenuation (NIST Tenet #4):** Enforces `ChildScope = ParentScope ∩ RequestedScope` via monotonic delegation chains. Denies any superset permission expansion.
 - **Deterministic Policy Gateway (NIST Tenet #8):** Separates probabilistic prompt reasoning from tool execution. The agent never receives downstream credentials; Conjoiner evaluates deterministic AST/allowlists and executes tools atomically.
@@ -31,7 +31,7 @@
 Parent Agent (Probabilistic)
       │
       ▼ (Request Task Token)
-Conjoiner Broker ──► Signs Ephemeral DPoP Token (30s TTL, Ed25519)
+Conjoiner Broker ──► Signs Ephemeral DPoP Token (30s TTL, ML-DSA-87)
       │
       ▼ (Sub-Agent Delegation)
 Attenuating Scope Engine ──► Validates ChildScope ⊆ ParentScope
@@ -117,7 +117,8 @@ Every primary developer use case is backed by dedicated, copy-pasteable recipes 
 
 | Use Case | Scenario & Quick Recipe | Full Guide |
 | :--- | :--- | :--- |
-| **Ephemeral DPoP Delegation** | Issue 30s TTL Ed25519-bound capability tokens to subagents:<br/>`conjoiner token issue --subagent worker-1 --ttl 30s` | [Guide](docs/use-cases/01-ephemeral-dpop-delegation.md) |
+| **Ephemeral DPoP Delegation** | Issue 30s TTL ML-DSA-87-bound capability tokens to subagents:<br/>`conjoiner token issue --scope "fs:read:/tmp/workspace" --ttl 30s` | [Guide](docs/use-cases/01-ephemeral-dpop-delegation.md) |
+| **CNSA 2.0 ML-DSA-87 DPoP & TLS 1.3** | Use `kid`-compact `~6.4 KiB` ML-DSA-87 DPoP proofs, SHA-512 intent ledgers, and `SecP384r1MLKEM1024` egress TLS | [Guide](docs/use-cases/cnsa2-mldsa87-ca-and-dpop.md) |
 | **Path-Restricted Attenuation** | Monotonically restrict subagent write capabilities to a subfolder:<br/>`conjoiner token attenuate --token "$PARENT" --restrict-path "./src/components"` | [Guide](docs/use-cases/02-path-restricted-attenuation.md) |
 | **Cryptographic Intent Ledger** | Maintain and verify an immutable Merkle audit trail of all subagent actions:<br/>`conjoiner audit --verify` | [Guide](docs/use-cases/03-cryptographic-intent-ledger.md) |
 | **MCP Repo-Confinement & Inode Pinning** | Prevent traversal & symlink escapes in tool calls (`write_file`/`edit_file`):<br/>`conjoiner gate confinement --root "$PWD" --path "$TARGET"` | `pkg/containment` |

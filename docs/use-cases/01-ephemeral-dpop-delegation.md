@@ -2,7 +2,7 @@
 
 > **Use Case ID:** `CNJ-UC-01`  
 > **Target Audience:** Multi-Agent Orchestrators, Systems Architects, Security Engineers  
-> **Platform Mechanism:** RFC 9449 Ed25519 Demonstrating Proof-of-Possession (DPoP)  
+> **Platform Mechanism:** RFC 9449 ML-DSA-87 (FIPS 204) Demonstrating Proof-of-Possession (DPoP)  
 
 ---
 
@@ -14,7 +14,7 @@ When a coordinator agent delegates a task to an autonomous subagent (e.g. runnin
 
 ## 2. When to Use This
 
-Use **Ephemeral DPoP Delegation** whenever a parent agent spawns a subagent. Conjoiner issues an Ed25519 DPoP JWT bound to the subagent's ephemeral keypair, with a strict 30-second TTL. The token can only be used by the entity holding the private key and expires automatically.
+Use **Ephemeral DPoP Delegation** whenever a parent agent spawns a subagent. Conjoiner issues an ML-DSA-87 DPoP JWT bound to the subagent's ephemeral keypair, with a strict 30-second TTL. The token can only be used by the entity holding the private key and expires automatically.
 
 ---
 
@@ -24,7 +24,7 @@ Use **Ephemeral DPoP Delegation** whenever a parent agent spawns a subagent. Con
 flowchart LR
     Parent["Parent Coordinator Agent"] --> Mint["conjoiner token issue<br/>--subagent worker-1 --ttl 30s"]
     
-    Mint --> DPoP["Ed25519 DPoP Token<br/>(Cryptographically bound to worker-1)"]
+    Mint --> DPoP["ML-DSA-87 DPoP Token<br/>(Cryptographically bound to worker-1)"]
     
     DPoP --> Worker["Worker Subagent"]
     Worker --> Gate["conjoiner gate (Validates signature & TTL)"]
@@ -79,7 +79,7 @@ Output:
 
 ## 7. Security Invariants & Blast Radius
 
-- **Cryptographic Binding:** Stealing the bearer token is useless without the ephemeral Ed25519 private key.
+- **Cryptographic Binding:** Stealing the bearer token is useless without the ephemeral ML-DSA-87 private key.
 - **Fail-Closed Gate:** Missing signatures or clock skew beyond 5 seconds cause immediate denial.
 
 ---

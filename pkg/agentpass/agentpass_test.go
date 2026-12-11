@@ -2,8 +2,7 @@ package agentpass
 
 import (
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
+	"crypto/mldsa"
 	"os"
 	"strings"
 	"testing"
@@ -12,13 +11,13 @@ import (
 	"github.com/bonjoski/conjoiner/pkg/token"
 )
 
-func generateTestKeys(t *testing.T) (ed25519.PublicKey, ed25519.PrivateKey) {
+func generateTestKeys(t *testing.T) (*mldsa.PublicKey, *mldsa.PrivateKey) {
 	t.Helper()
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	priv, err := mldsa.GenerateKey(mldsa.MLDSA87())
 	if err != nil {
 		t.Fatalf("failed generating test keys: %v", err)
 	}
-	return pub, priv
+	return priv.PublicKey(), priv
 }
 
 func TestIssueRootPass_Success(t *testing.T) {
@@ -318,7 +317,7 @@ func TestHardwareGate_AmortizedLease(t *testing.T) {
 }
 
 func BenchmarkAgentPass_MintToolToken(b *testing.B) {
-	_, priv, _ := ed25519.GenerateKey(rand.Reader)
+	priv, _ := mldsa.GenerateKey(mldsa.MLDSA87())
 	now := time.Now()
 
 	opts := IssueOptions{

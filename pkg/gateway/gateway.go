@@ -2,7 +2,7 @@ package gateway
 
 import (
 	"context"
-	"crypto/ed25519"
+	"crypto/mldsa"
 	"errors"
 	"fmt"
 	"strings"
@@ -44,8 +44,9 @@ var (
 
 // Gateway intercepts and deterministically authorizes tool requests.
 type Gateway struct {
-	brokerPubKey        ed25519.PublicKey
+	brokerPubKey        *mldsa.PublicKey
 	replayCache         token.ReplayCache
+	dpopKeyResolver     token.DPoPKeyResolver
 	revocationStore     token.RevocationStore
 	policyEngine        PolicyEngine
 	executor            ToolExecutor
@@ -57,8 +58,9 @@ type Gateway struct {
 
 // GatewayConfig defines dependencies for constructing a Gateway.
 type GatewayConfig struct {
-	BrokerPubKey        ed25519.PublicKey
+	BrokerPubKey        *mldsa.PublicKey
 	ReplayCache         token.ReplayCache
+	DPoPKeyResolver     token.DPoPKeyResolver
 	RevocationStore     token.RevocationStore
 	PolicyEngine        PolicyEngine
 	Executor            ToolExecutor
@@ -72,6 +74,9 @@ type GatewayConfig struct {
 func NewGateway(cfg GatewayConfig) (*Gateway, error) {
 	if cfg.BrokerPubKey == nil {
 		return nil, errors.New("broker public key is required for gateway")
+	}
+	if cfg.BrokerPubKey.Parameters() != mldsa.MLDSA87() {
+		return nil, errors.New("broker public key must use ML-DSA-87")
 	}
 	if cfg.ReplayCache == nil {
 		cfg.ReplayCache = token.NewMemoryReplayCache()
@@ -99,6 +104,7 @@ func NewGateway(cfg GatewayConfig) (*Gateway, error) {
 	return &Gateway{
 		brokerPubKey:        cfg.BrokerPubKey,
 		replayCache:         cfg.ReplayCache,
+		dpopKeyResolver:     cfg.DPoPKeyResolver,
 		revocationStore:     cfg.RevocationStore,
 		policyEngine:        cfg.PolicyEngine,
 		executor:            cfg.Executor,
@@ -180,32 +186,21 @@ func (g *Gateway) Execute(ctx context.Context, req ToolInvocationRequest) (*Tool
 		}
 	}
 
-	// 2. Validate DPoP Proof
+	// 2. Validate DPoP Proof (full JWK or kid-compact)
 	// The proof must bind to action "EXEC" and target URI "tool://<toolName>"
 	expectedURI := fmt.Sprintf("tool://%s", req.ToolName)
 	var dpopJWK *token.JWK
-	if nonce != "" {
-		_, dpopJWK, err = token.ValidateProofWithNonce(
-			req.DPoPProof,
-			"EXEC",
-			expectedURI,
-			req.Token,
-			nonce,
-			30*time.Second,
-			g.replayCache,
-			now,
-		)
-	} else {
-		_, dpopJWK, err = token.ValidateProof(
-			req.DPoPProof,
-			"EXEC",
-			expectedURI,
-			req.Token, // Validates ath hash against presented token
-			30*time.Second,
-			g.replayCache,
-			now,
-		)
-	}
+	_, dpopJWK, err = token.ValidateProofWithKeyResolver(
+		req.DPoPProof,
+		"EXEC",
+		expectedURI,
+		req.Token, // Validates SHA-512 ath hash against presented token
+		nonce,
+		30*time.Second,
+		g.replayCache,
+		now,
+		g.dpopKeyResolver,
+	)
 	if err != nil {
 		return nil, fmt.Errorf("dpop proof validation failed: %w", err)
 	}

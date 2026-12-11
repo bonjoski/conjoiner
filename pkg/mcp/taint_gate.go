@@ -2,7 +2,7 @@ package mcp
 
 import (
 	"bytes"
-	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
@@ -171,7 +171,7 @@ func (g *DefaultTaintGate) EvaluateEgress(sessionID, toolName string, payload []
 		// 1. Shingle exact-match
 		for _, s := range shingles {
 			if len(s) > 0 && bytes.Contains(v, s) {
-				fp := sha256.Sum256(s)
+				fp := sha512.Sum512(s)
 				return false, fmt.Sprintf("taint violation: payload contains data slice [%x]", fp[:4])
 			}
 		}

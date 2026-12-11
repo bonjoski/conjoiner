@@ -2,8 +2,7 @@ package ledger
 
 import (
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
+	"crypto/mldsa"
 	"errors"
 	"fmt"
 	"os"
@@ -35,22 +34,22 @@ type Ledger interface {
 	VerifySession(sessionID string) ([]*SignedIntentReceipt, error)
 	GetReceipts(sessionID string) ([]*SignedIntentReceipt, error)
 	Close() error
-	PublicKey() ed25519.PublicKey
+	PublicKey() *mldsa.PublicKey
 }
 
 // Config configures the cryptographic intent ledger engine.
 type Config struct {
 	BaseDir    string
 	InMemory   bool
-	PrivateKey ed25519.PrivateKey
+	PrivateKey *mldsa.PrivateKey
 	SyncWrites bool
 }
 
 // Engine implements Ledger with per-session partitioned WAL files to eliminate lock contention.
 type Engine struct {
 	mu         sync.RWMutex
-	privKey    ed25519.PrivateKey
-	pubKey     ed25519.PublicKey
+	privKey    *mldsa.PrivateKey
+	pubKey     *mldsa.PublicKey
 	baseDir    string
 	inMemory   bool
 	syncWrites bool
@@ -61,20 +60,20 @@ type Engine struct {
 // NewEngine creates and initializes a new Ledger Engine.
 func NewEngine(cfg Config) (*Engine, error) {
 	priv := cfg.PrivateKey
-	var pub ed25519.PublicKey
+	var pub *mldsa.PublicKey
 
 	if priv == nil {
-		p, s, err := ed25519.GenerateKey(rand.Reader)
+		s, err := mldsa.GenerateKey(mldsa.MLDSA87())
 		if err != nil {
-			return nil, fmt.Errorf("failed generating ephemeral ledger key: %w", err)
+			return nil, fmt.Errorf("failed generating ephemeral ML-DSA-87 ledger key: %w", err)
 		}
 		priv = s
-		pub = p
+		pub = s.PublicKey()
 	} else {
-		if len(priv) != ed25519.PrivateKeySize {
-			return nil, errors.New("invalid private key size: expected ed25519.PrivateKey")
+		if priv.PublicKey().Parameters() != mldsa.MLDSA87() {
+			return nil, errors.New("invalid private key: expected ML-DSA-87 private key")
 		}
-		pub = priv.Public().(ed25519.PublicKey)
+		pub = priv.PublicKey()
 	}
 
 	baseDir := cfg.BaseDir
@@ -92,8 +91,8 @@ func NewEngine(cfg Config) (*Engine, error) {
 	}, nil
 }
 
-// PublicKey returns the Ed25519 public key used to verify receipts.
-func (e *Engine) PublicKey() ed25519.PublicKey {
+// PublicKey returns the ML-DSA-87 public key used to verify receipts.
+func (e *Engine) PublicKey() *mldsa.PublicKey {
 	return e.pubKey
 }
 

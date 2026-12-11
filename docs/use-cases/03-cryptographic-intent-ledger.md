@@ -2,7 +2,7 @@
 
 > **Use Case ID:** `CNJ-UC-03`  
 > **Target Audience:** Compliance Officers, Security Auditors, Multi-Agent Supervisors  
-> **Platform Mechanism:** Merkle Tree Audit Ledger & Ed25519 Signatures  
+> **Platform Mechanism:** SHA-512 Hash-Chained Audit Ledger & ML-DSA-87 (FIPS 204) Signatures  
 
 ---
 
@@ -24,7 +24,7 @@ Use the **Cryptographic Intent Ledger** to record every tool invocation, delegat
 flowchart LR
     Action["Subagent Action Executed"] --> Ledger["conjoiner gate (Records Event)"]
     
-    Ledger --> Merkle["Append-Only Merkle Tree<br/>• SHA-256 Hash Chaining<br/>• Ed25519 Signature per Entry"]
+    Ledger --> Merkle["Append-Only Hash Chain<br/>• SHA-512 Hash Chaining<br/>• ML-DSA-87 Signature per Entry"]
     
     Merkle --> Verify["conjoiner audit --verify<br/>(Confirms zero tampering or history deletion)"]
 ```
@@ -73,7 +73,7 @@ Attempting to manually alter entries in `~/.conjoiner/ledger.db` causes `conjoin
 
 ## 7. Security Invariants & Blast Radius
 
-- **Tamper Evidence:** Any modification to past ledger entries breaks the SHA-256 cryptographic chain.
+- **Tamper Evidence:** Any modification to past ledger entries breaks the SHA-512 cryptographic chain.
 - **Attribution Non-Repudiation:** Every action is signed with the subagent's DPoP private key.
 
 ---

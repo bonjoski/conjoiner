@@ -1,7 +1,7 @@
 package token
 
 import (
-	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/base64"
@@ -38,17 +38,19 @@ const (
 	DefaultIssuer = "conjoiner:broker"
 	// DefaultAudience is the default target audience for tool invocation.
 	DefaultAudience = "conjoiner:gateway"
+	// MaxTaskTokenBytes enforces a strict 16 KiB cap on compact ML-DSA-87 TaskToken JWTs.
+	MaxTaskTokenBytes = 16 * 1024
 )
 
 // CNF defines the RFC 9449 confirmation claim for DPoP binding.
 type CNF struct {
-	JKT string `json:"jkt"` // RFC 7638 JWK Thumbprint
+	JKT string `json:"jkt"` // SHA-512 JWK Thumbprint
 }
 
 // TokenHeader defines the JWS header for Conjoiner tokens.
 type TokenHeader struct {
 	Typ string `json:"typ"` // "conjoiner+jwt"
-	Alg string `json:"alg"` // "EdDSA"
+	Alg string `json:"alg"` // "ML-DSA-87"
 }
 
 // TaskToken represents an ephemeral, cryptographically bound agent token.
@@ -84,11 +86,18 @@ func (t *TaskToken) VerifyDPoPBinding(expectedThumbprint string) bool {
 	return subtle.ConstantTimeCompare([]byte(t.CNF.JKT), []byte(expectedThumbprint)) == 1
 }
 
-// Sign serializes and cryptographically signs the TaskToken with the Broker's private key.
-func (t *TaskToken) Sign(brokerPrivKey ed25519.PrivateKey) (string, error) {
+// Sign serializes and cryptographically signs the TaskToken with the Broker's ML-DSA-87 private key.
+func (t *TaskToken) Sign(brokerPrivKey *mldsa.PrivateKey) (string, error) {
+	if brokerPrivKey == nil {
+		return "", errors.New("broker private key is required")
+	}
+	if brokerPrivKey.PublicKey().Parameters() != mldsa.MLDSA87() {
+		return "", ErrUnsupportedAlgorithm
+	}
+
 	header := TokenHeader{
 		Typ: "conjoiner+jwt",
-		Alg: "EdDSA",
+		Alg: MLDSA87Algorithm,
 	}
 
 	headerJSON, err := json.Marshal(header)
@@ -105,21 +114,36 @@ func (t *TaskToken) Sign(brokerPrivKey ed25519.PrivateKey) (string, error) {
 	payloadEnc := base64.RawURLEncoding.EncodeToString(payloadJSON)
 
 	signingInput := headerEnc + "." + payloadEnc
-	sig := ed25519.Sign(brokerPrivKey, []byte(signingInput))
+	sig, err := brokerPrivKey.Sign(nil, []byte(signingInput), nil)
+	if err != nil {
+		return "", fmt.Errorf("failed signing task token with ML-DSA-87: %w", err)
+	}
 	sigEnc := base64.RawURLEncoding.EncodeToString(sig)
 
 	return signingInput + "." + sigEnc, nil
 }
 
-// ParseAndVerifyToken parses and validates a compact JWT token using the Broker's public key.
-// ParseAndVerifyToken parses and validates a compact JWT token using the Broker's public key
+// ParseAndVerifyToken parses and validates a compact JWT token using the Broker's ML-DSA-87 public key
 // and validates against the DefaultRevocationStore.
-func ParseAndVerifyToken(tokenJWT string, brokerPubKey ed25519.PublicKey, now time.Time) (*TaskToken, error) {
+func ParseAndVerifyToken(tokenJWT string, brokerPubKey *mldsa.PublicKey, now time.Time) (*TaskToken, error) {
 	return ParseAndVerifyTokenWithRevocation(tokenJWT, brokerPubKey, now, DefaultRevocationStore)
 }
 
 // ParseAndVerifyTokenWithRevocation parses and validates a compact JWT token with explicit revocation store checks.
-func ParseAndVerifyTokenWithRevocation(tokenJWT string, brokerPubKey ed25519.PublicKey, now time.Time, revStore RevocationStore) (*TaskToken, error) {
+func ParseAndVerifyTokenWithRevocation(tokenJWT string, brokerPubKey *mldsa.PublicKey, now time.Time, revStore RevocationStore) (*TaskToken, error) {
+	if len(tokenJWT) > MaxTaskTokenBytes {
+		return nil, fmt.Errorf("%w: token exceeds %d byte cap", ErrMalformedToken, MaxTaskTokenBytes)
+	}
+	if strings.ContainsAny(tokenJWT, "\r\n") {
+		return nil, fmt.Errorf("%w: token contains line breaks", ErrMalformedToken)
+	}
+	if brokerPubKey == nil {
+		return nil, ErrInvalidTokenSignature
+	}
+	if brokerPubKey.Parameters() != mldsa.MLDSA87() {
+		return nil, ErrInvalidTokenSignature
+	}
+
 	parts := strings.Split(tokenJWT, ".")
 	if len(parts) != 3 {
 		return nil, ErrMalformedToken
@@ -139,6 +163,9 @@ func ParseAndVerifyTokenWithRevocation(tokenJWT string, brokerPubKey ed25519.Pub
 	if err != nil {
 		return nil, fmt.Errorf("%w: invalid signature base64: %w", ErrMalformedToken, err)
 	}
+	if len(sigBytes) != MLDSA87SignatureSize {
+		return nil, ErrInvalidTokenSignature
+	}
 
 	var header TokenHeader
 	if err := json.Unmarshal(headerBytes, &header); err != nil {
@@ -148,38 +175,38 @@ func ParseAndVerifyTokenWithRevocation(tokenJWT string, brokerPubKey ed25519.Pub
 	if header.Typ != "conjoiner+jwt" {
 		return nil, fmt.Errorf("%w: expected typ 'conjoiner+jwt', got '%s'", ErrMalformedToken, header.Typ)
 	}
-	if header.Alg != "EdDSA" {
-		return nil, fmt.Errorf("%w: expected alg 'EdDSA', got '%s'", ErrMalformedToken, header.Alg)
+	if header.Alg != MLDSA87Algorithm {
+		return nil, fmt.Errorf("%w: expected alg '%s', got '%s'", ErrMalformedToken, MLDSA87Algorithm, header.Alg)
 	}
 
 	signingInput := parts[0] + "." + parts[1]
-	if !ed25519.Verify(brokerPubKey, []byte(signingInput), sigBytes) {
+	if err := mldsa.Verify(brokerPubKey, []byte(signingInput), sigBytes, nil); err != nil {
 		return nil, ErrInvalidTokenSignature
 	}
 
-	var token TaskToken
-	if err := json.Unmarshal(payloadBytes, &token); err != nil {
+	var tok TaskToken
+	if err := json.Unmarshal(payloadBytes, &tok); err != nil {
 		return nil, fmt.Errorf("%w: invalid payload json: %w", ErrMalformedToken, err)
 	}
 
 	// Verify revocation status
-	if revStore != nil && revStore.IsRevoked(token.JTI, token.SessionID, token.Subject) {
+	if revStore != nil && revStore.IsRevoked(tok.JTI, tok.SessionID, tok.Subject) {
 		return nil, ErrTokenRevoked
 	}
 
 	// Verify expiration
-	if token.IsExpired(now) {
+	if tok.IsExpired(now) {
 		return nil, fmt.Errorf("%w: expired at %s, current %s", ErrExpiredToken,
-			time.Unix(token.ExpiresAt, 0).UTC(), now.UTC())
+			time.Unix(tok.ExpiresAt, 0).UTC(), now.UTC())
 	}
 
 	// Verify clock skew (not issued in far future)
-	issuedAt := time.Unix(token.IssuedAt, 0).UTC()
+	issuedAt := time.Unix(tok.IssuedAt, 0).UTC()
 	if issuedAt.Sub(now) > 5*time.Second {
 		return nil, fmt.Errorf("%w: issued at %s is in future relative to %s", ErrTokenNotYetValid, issuedAt, now)
 	}
 
-	return &token, nil
+	return &tok, nil
 }
 
 // GenerateUUIDv4 produces a cryptographically secure RFC 4122 v4 UUID string.
@@ -193,28 +220,37 @@ func GenerateUUIDv4() (string, error) {
 	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), nil
 }
 
-// ComputeJWKThumbprint calculates the RFC 7638 JWK thumbprint for an Ed25519 public key.
-func ComputeJWKThumbprint(pubKey ed25519.PublicKey) string {
+// ComputeJWKThumbprint calculates the SHA-512 JWK thumbprint for an ML-DSA-87 public key.
+func ComputeJWKThumbprint(pubKey *mldsa.PublicKey) string {
+	if pubKey == nil {
+		return ""
+	}
 	jwk := JWK{
-		Kty: "OKP",
-		Crv: "Ed25519",
-		X:   base64.RawURLEncoding.EncodeToString(pubKey),
+		Kty: "AKP",
+		Alg: MLDSA87Algorithm,
+		Pub: base64.RawURLEncoding.EncodeToString(pubKey.Bytes()),
 	}
 	return jwk.Thumbprint()
 }
 
 // MintWorkloadIdentity mints an ephemeral TaskToken with subject spiffe://bonjo.dev/agent/<session_id>,
 // DPoP binding to pubKey, unique UUID JTI, strictly enforced 30s TTL (DefaultTTL), and depth 0.
-func MintWorkloadIdentity(sessionID string, pubKey ed25519.PublicKey, scopes []string, privKey ed25519.PrivateKey) (*TaskToken, string, error) {
+func MintWorkloadIdentity(sessionID string, pubKey *mldsa.PublicKey, scopes []string, privKey *mldsa.PrivateKey) (*TaskToken, string, error) {
 	sessionID = strings.TrimSpace(sessionID)
 	if sessionID == "" {
 		return nil, "", errors.New("sessionID cannot be empty")
 	}
-	if len(pubKey) != ed25519.PublicKeySize {
-		return nil, "", errors.New("invalid public key size: expected ed25519.PublicKeySize")
+	if pubKey == nil {
+		return nil, "", errors.New("invalid public key: expected ML-DSA-87 public key")
 	}
-	if len(privKey) != ed25519.PrivateKeySize {
-		return nil, "", errors.New("invalid private key size: expected ed25519.PrivateKeySize")
+	if pubKey.Parameters() != mldsa.MLDSA87() {
+		return nil, "", errors.New("invalid public key: expected ML-DSA-87 parameters")
+	}
+	if privKey == nil {
+		return nil, "", errors.New("invalid private key: expected ML-DSA-87 private key")
+	}
+	if privKey.PublicKey().Parameters() != mldsa.MLDSA87() {
+		return nil, "", errors.New("invalid private key: expected ML-DSA-87 parameters")
 	}
 
 	jti, err := GenerateUUIDv4()

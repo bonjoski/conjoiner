@@ -4,7 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/ed25519"
+	"crypto/mldsa"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -117,7 +117,8 @@ type Config struct {
 	TargetArgs              []string
 	AllowedScopes           []string
 	Token                   string
-	BrokerPubKey            ed25519.PublicKey
+	BrokerPubKey            *mldsa.PublicKey
+	DPoPKeyResolver         token.DPoPKeyResolver
 	MaxMessageSize          int64
 	ScrubSecrets            bool
 	EnableTaintGate         bool
@@ -171,15 +172,20 @@ type TransportShim struct {
 	pending               map[string]string // maps request ID string to method name
 }
 
-func resolveAmbientBrokerPubKey() ed25519.PublicKey {
+func resolveAmbientBrokerPubKey() *mldsa.PublicKey {
 	if pubB64 := strings.TrimSpace(os.Getenv("CONJOINER_BROKER_PUBKEY")); pubB64 != "" {
-		if raw, err := base64.StdEncoding.DecodeString(pubB64); err == nil && len(raw) == ed25519.PublicKeySize {
-			return ed25519.PublicKey(raw)
+		if raw, err := base64.StdEncoding.DecodeString(pubB64); err == nil && len(raw) == token.MLDSA87PublicKeySize {
+			if pub, keyErr := mldsa.NewPublicKey(mldsa.MLDSA87(), raw); keyErr == nil {
+				return pub
+			}
 		}
 	}
 	if privB64 := strings.TrimSpace(os.Getenv("CONJOINER_ROOT_KEY")); privB64 != "" {
-		if raw, err := base64.StdEncoding.DecodeString(privB64); err == nil && len(raw) == ed25519.PrivateKeySize {
-			return ed25519.PrivateKey(raw).Public().(ed25519.PublicKey)
+		if raw, err := base64.StdEncoding.DecodeString(privB64); err == nil && len(raw) == token.MLDSA87SeedSize {
+			defer clear(raw)
+			if priv, keyErr := mldsa.NewPrivateKey(mldsa.MLDSA87(), raw); keyErr == nil {
+				return priv.PublicKey()
+			}
 		}
 	}
 	return nil
@@ -215,6 +221,7 @@ func NewTransportShim(cfg Config) (*TransportShim, error) {
 	if tokStr == "" && len(rawScopes) == 0 {
 		tokStr = strings.TrimSpace(os.Getenv("CONJOINER_TOKEN"))
 	}
+	cfg.Token = tokStr
 
 	var (
 		scopeSet      attenuation.ScopeSet
@@ -223,11 +230,11 @@ func NewTransportShim(cfg Config) (*TransportShim, error) {
 
 	if tokStr != "" {
 		pubKey := cfg.BrokerPubKey
-		if len(pubKey) != ed25519.PublicKeySize {
+		if pubKey == nil || pubKey.Parameters() != mldsa.MLDSA87() {
 			pubKey = resolveAmbientBrokerPubKey()
 		}
-		if len(pubKey) != ed25519.PublicKeySize {
-			return nil, fmt.Errorf("%w: broker public key is required to verify token", ErrInvalidShimToken)
+		if pubKey == nil || pubKey.Parameters() != mldsa.MLDSA87() {
+			return nil, fmt.Errorf("%w: ML-DSA-87 broker public key is required to verify token", ErrInvalidShimToken)
 		}
 
 		parsedTok, err := token.ParseAndVerifyToken(tokStr, pubKey, time.Now().UTC())
@@ -1149,12 +1156,12 @@ func (s *TransportShim) processInboundLine(line []byte, clientOut io.Writer) ([]
 						Retryable:      true,
 						Summary:        "Paused tool call: missing required RFC 9449 DPoP proof.",
 						RemediationCmd: "conjoiner explain dpop --why",
-						Why:            "DPoP binds each tool invocation to the agent's ephemeral Ed25519 keypair to defeat bearer token theft.",
+						Why:            "DPoP binds each tool invocation to the agent's ephemeral ML-DSA-87 keypair to defeat bearer token theft.",
 						ReceiptID:      sirID,
 					})
 				return nil, false
 			}
-			_, jwk, dpopErr := token.ValidateProofWithNonce(
+			_, jwk, dpopErr := token.ValidateProofWithKeyResolver(
 				callDPoP,
 				MCPDPoPMethod,
 				MCPDPoPURI(params.Name),
@@ -1163,6 +1170,7 @@ func (s *TransportShim) processInboundLine(line []byte, clientOut io.Writer) ([]
 				s.dpopMaxSkew,
 				s.dpopReplayCache,
 				time.Now().UTC(),
+				s.cfg.DPoPKeyResolver,
 			)
 			if dpopErr == nil && s.verifiedToken != nil && s.verifiedToken.CNF.JKT != "" {
 				if !s.verifiedToken.VerifyDPoPBinding(jwk.Thumbprint()) {
@@ -1234,7 +1242,13 @@ func (s *TransportShim) processInboundLine(line []byte, clientOut io.Writer) ([]
 			}
 			if matched {
 				s.canaryGuard.EmitArgusAlert(hit, params.Name)
-				reason := fmt.Sprintf("canary tripwire triggered (canary_id=%s kind=%s sha256=%s)", hit.CanaryID, hit.Kind, hit.ValueSHA256)
+				digestTag := hit.ValueSHA512
+				digestAlg := "sha512"
+				if digestTag == "" {
+					digestTag = hit.ValueSHA256
+					digestAlg = "sha256"
+				}
+				reason := fmt.Sprintf("canary tripwire triggered (canary_id=%s kind=%s %s=%s)", hit.CanaryID, hit.Kind, digestAlg, digestTag)
 				sirID := s.recordSIR(activeSessionID, params.Name, callDPoP, params.Arguments, ledger.VerdictDenyDrift, reason)
 				s.writeToolDenial(clientOut, msg.ID, ErrCodeTaintViolation,
 					"Conjoiner policy blocked tool call: "+reason,

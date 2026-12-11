@@ -1,13 +1,21 @@
 package attenuation
 
 import (
-	"crypto/ed25519"
-	"crypto/sha256"
+	"crypto/mldsa"
+	"crypto/sha512"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
+)
+
+const (
+	// MLDSA87PublicKeySize is the FIPS 204 ML-DSA-87 public key size in bytes.
+	MLDSA87PublicKeySize = 2592
+	// MLDSA87SignatureSize is the FIPS 204 ML-DSA-87 signature size in bytes.
+	MLDSA87SignatureSize = 4627
 )
 
 var (
@@ -29,34 +37,34 @@ const (
 // DelegationPayload represents the canonical payload signed at each delegation hop.
 type DelegationPayload struct {
 	ParentTokenID  string   `json:"parent_token_id"`
-	ChildPublicKey string   `json:"child_public_key"` // base64-encoded Ed25519 public key
+	ChildPublicKey string   `json:"child_public_key"` // base64-encoded ML-DSA-87 public key
 	Scopes         []string `json:"scopes"`
 	IssuedAt       int64    `json:"iat"` // Unix epoch seconds
 	ExpiresAt      int64    `json:"exp"` // Unix epoch seconds
 	Depth          int      `json:"depth"`
 }
 
-// DelegationEnvelope contains the signed payload and cryptographic proof.
+// DelegationEnvelope contains the signed payload and cryptographic ML-DSA-87 proof.
 type DelegationEnvelope struct {
 	Payload   DelegationPayload `json:"payload"`
-	Signature string            `json:"signature"` // base64-encoded Ed25519 signature
+	Signature string            `json:"signature"` // base64-encoded ML-DSA-87 signature
 }
 
-// CanonicalDigest computes the SHA-256 digest of the canonical JSON representation of the payload.
+// CanonicalDigest computes the SHA-512 digest of the canonical JSON representation of the payload.
 func (p DelegationPayload) CanonicalDigest() ([]byte, error) {
-	bytes, err := json.Marshal(p)
+	raw, err := json.Marshal(p)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal delegation payload: %w", err)
 	}
-	digest := sha256.Sum256(bytes)
+	digest := sha512.Sum512(raw)
 	return digest[:], nil
 }
 
-// CreateEnvelope creates and signs a new DelegationEnvelope from parent to child.
+// CreateEnvelope creates and signs a new DelegationEnvelope from parent to child using ML-DSA-87.
 func CreateEnvelope(
 	parentTokenID string,
-	childPubKey ed25519.PublicKey,
-	parentPrivKey ed25519.PrivateKey,
+	childPubKey *mldsa.PublicKey,
+	parentPrivKey *mldsa.PrivateKey,
 	parentScope ScopeSet,
 	requestedScope ScopeSet,
 	ttl time.Duration,
@@ -64,6 +72,18 @@ func CreateEnvelope(
 ) (*DelegationEnvelope, error) {
 	if depth > MaxDelegationDepth {
 		return nil, fmt.Errorf("%w: depth %d > %d", ErrMaxDepthExceeded, depth, MaxDelegationDepth)
+	}
+	if childPubKey == nil {
+		return nil, errors.New("child public key is required")
+	}
+	if childPubKey.Parameters() != mldsa.MLDSA87() {
+		return nil, errors.New("child public key must use ML-DSA-87")
+	}
+	if parentPrivKey == nil {
+		return nil, errors.New("parent private key is required")
+	}
+	if parentPrivKey.PublicKey().Parameters() != mldsa.MLDSA87() {
+		return nil, errors.New("parent private key must use ML-DSA-87")
 	}
 
 	// Enforce scope attenuation invariant: ChildScope ⊆ ParentScope
@@ -75,7 +95,7 @@ func CreateEnvelope(
 	now := time.Now().UTC()
 	payload := DelegationPayload{
 		ParentTokenID:  parentTokenID,
-		ChildPublicKey: base64.StdEncoding.EncodeToString(childPubKey),
+		ChildPublicKey: base64.StdEncoding.EncodeToString(childPubKey.Bytes()),
 		Scopes:         attenuated.Strings(),
 		IssuedAt:       now.Unix(),
 		ExpiresAt:      now.Add(ttl).Unix(),
@@ -87,7 +107,10 @@ func CreateEnvelope(
 		return nil, err
 	}
 
-	sig := ed25519.Sign(parentPrivKey, digest)
+	sig, err := parentPrivKey.Sign(nil, digest, nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed signing delegation envelope with ML-DSA-87: %w", err)
+	}
 
 	return &DelegationEnvelope{
 		Payload:   payload,
@@ -95,16 +118,28 @@ func CreateEnvelope(
 	}, nil
 }
 
-// Verify verifies the envelope's cryptographic signature against the parent public key and checks expiry.
-func (e *DelegationEnvelope) Verify(parentPubKey ed25519.PublicKey, now time.Time) error {
+// Verify verifies the envelope's ML-DSA-87 signature against the parent public key and checks expiry.
+func (e *DelegationEnvelope) Verify(parentPubKey *mldsa.PublicKey, now time.Time) error {
+	if parentPubKey == nil {
+		return ErrInvalidEnvelopeSignature
+	}
+	if parentPubKey.Parameters() != mldsa.MLDSA87() {
+		return ErrInvalidEnvelopeSignature
+	}
 	if now.Unix() > e.Payload.ExpiresAt {
 		return fmt.Errorf("%w: expired at %s, current %s", ErrExpiredEnvelope,
 			time.Unix(e.Payload.ExpiresAt, 0).UTC(), now.UTC())
+	}
+	if strings.ContainsAny(e.Signature, "\r\n") {
+		return fmt.Errorf("%w: signature contains line breaks", ErrInvalidEnvelopeSignature)
 	}
 
 	sigBytes, err := base64.StdEncoding.DecodeString(e.Signature)
 	if err != nil {
 		return fmt.Errorf("invalid base64 envelope signature: %w", err)
+	}
+	if len(sigBytes) != MLDSA87SignatureSize {
+		return ErrInvalidEnvelopeSignature
 	}
 
 	digest, err := e.Payload.CanonicalDigest()
@@ -112,7 +147,7 @@ func (e *DelegationEnvelope) Verify(parentPubKey ed25519.PublicKey, now time.Tim
 		return err
 	}
 
-	if !ed25519.Verify(parentPubKey, digest, sigBytes) {
+	if err := mldsa.Verify(parentPubKey, digest, sigBytes, nil); err != nil {
 		return ErrInvalidEnvelopeSignature
 	}
 
@@ -123,13 +158,19 @@ func (e *DelegationEnvelope) Verify(parentPubKey ed25519.PublicKey, now time.Tim
 // Enforces:
 // 1. Monotonic scope decay: Scope_i ⊆ Scope_{i-1}
 // 2. Signer linkage: Signer of hop i is Child of hop {i-1}
-// 3. Cryptographic integrity of each envelope
-func VerifyChain(chain []DelegationEnvelope, rootPubKey ed25519.PublicKey, now time.Time) error {
+// 3. Cryptographic integrity of each ML-DSA-87 envelope
+func VerifyChain(chain []DelegationEnvelope, rootPubKey *mldsa.PublicKey, now time.Time) error {
 	if len(chain) == 0 {
 		return errors.New("delegation chain cannot be empty")
 	}
 	if len(chain) > MaxDelegationDepth {
 		return fmt.Errorf("%w: length %d > %d", ErrMaxDepthExceeded, len(chain), MaxDelegationDepth)
+	}
+	if rootPubKey == nil {
+		return errors.New("root public key is required")
+	}
+	if rootPubKey.Parameters() != mldsa.MLDSA87() {
+		return errors.New("root public key must use ML-DSA-87")
 	}
 
 	currentSignerPubKey := rootPubKey
@@ -158,17 +199,23 @@ func VerifyChain(chain []DelegationEnvelope, rootPubKey ed25519.PublicKey, now t
 			}
 		}
 
-		currentScopeSet = childScopeSet
-
-		// Next signer is this hop's child
+		if strings.ContainsAny(env.Payload.ChildPublicKey, "\r\n") {
+			return fmt.Errorf("%w: child public key contains line breaks at hop %d", ErrBrokenDelegationChain, i)
+		}
 		childPubKeyBytes, err := base64.StdEncoding.DecodeString(env.Payload.ChildPublicKey)
 		if err != nil {
-			return fmt.Errorf("invalid child public key at hop %d: %w", i, err)
+			return fmt.Errorf("invalid child public key base64 at hop %d: %w", i, err)
 		}
-		if len(childPubKeyBytes) != ed25519.PublicKeySize {
-			return fmt.Errorf("invalid child public key size at hop %d: %d", i, len(childPubKeyBytes))
+		if len(childPubKeyBytes) != MLDSA87PublicKeySize {
+			return fmt.Errorf("%w: invalid child public key length %d at hop %d", ErrBrokenDelegationChain, len(childPubKeyBytes), i)
 		}
-		currentSignerPubKey = ed25519.PublicKey(childPubKeyBytes)
+		nextPub, err := mldsa.NewPublicKey(mldsa.MLDSA87(), childPubKeyBytes)
+		if err != nil {
+			return fmt.Errorf("%w: invalid child ML-DSA-87 public key at hop %d: %v", ErrBrokenDelegationChain, i, err)
+		}
+
+		currentSignerPubKey = nextPub
+		currentScopeSet = childScopeSet
 	}
 
 	return nil

@@ -2,6 +2,8 @@ package token
 
 import (
 	"context"
+	"crypto/sha512"
+	"encoding/binary"
 	"errors"
 	"strings"
 	"sync"
@@ -28,11 +30,12 @@ type ReplayCache interface {
 
 type replayShard struct {
 	mu         sync.Mutex
-	entries    map[string]time.Time
+	entries    map[[sha512.Size]byte]time.Time
 	maxEntries int
 }
 
 // MemoryReplayCache provides a 16-way sharded, bounded in-memory thread-safe implementation of ReplayCache.
+// Keys are stored as fixed 64-byte SHA-512(jti) digests to cap memory under N=8 concurrency.
 type MemoryReplayCache struct {
 	shards [numReplayShards]replayShard
 }
@@ -50,40 +53,38 @@ func NewBoundedMemoryReplayCache(maxEntriesPerShard int) *MemoryReplayCache {
 	c := &MemoryReplayCache{}
 	for i := range c.shards {
 		c.shards[i] = replayShard{
-			entries:    make(map[string]time.Time),
+			entries:    make(map[[sha512.Size]byte]time.Time),
 			maxEntries: maxEntriesPerShard,
 		}
 	}
 	return c
 }
 
-func fnv32aShard(key string) uint32 {
-	var h uint32 = 2166136261
-	for i := 0; i < len(key); i++ {
-		h ^= uint32(key[i])
-		h *= 16777619
-	}
-	return h % numReplayShards
+func digestReplayKey(jti string) ([sha512.Size]byte, uint32) {
+	sum := sha512.Sum512([]byte(jti))
+	shardIdx := binary.BigEndian.Uint32(sum[:4]) % numReplayShards
+	return sum, shardIdx
 }
 
 // CheckAndSet checks if the given jti exists. If found and not expired, returns ErrReplayDetected.
-// Performs O(1) incremental expiry sampling per call rather than full-map scans under a global mutex.
+// Stores only the 64-byte SHA-512(jti) digest and performs O(1) incremental expiry sampling per call.
 func (c *MemoryReplayCache) CheckAndSet(jti string, expiresAt time.Time) error {
 	if strings.TrimSpace(jti) == "" {
 		return ErrInvalidDPoPProof
 	}
 
-	shard := &c.shards[fnv32aShard(jti)]
+	keyDigest, shardIdx := digestReplayKey(jti)
+	shard := &c.shards[shardIdx]
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
 
 	now := time.Now().UTC()
 
-	if exp, exists := shard.entries[jti]; exists {
+	if exp, exists := shard.entries[keyDigest]; exists {
 		if now.Before(exp) {
 			return ErrReplayDetected
 		}
-		delete(shard.entries, jti)
+		delete(shard.entries, keyDigest)
 	}
 
 	// Incremental O(1) bounded expiry eviction (Go randomizes map iteration offsets)
@@ -110,7 +111,7 @@ func (c *MemoryReplayCache) CheckAndSet(jti string, expiresAt time.Time) error {
 		}
 	}
 
-	shard.entries[jti] = expiresAt
+	shard.entries[keyDigest] = expiresAt
 	return nil
 }
 

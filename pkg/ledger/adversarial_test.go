@@ -3,8 +3,7 @@ package ledger
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
+	"crypto/mldsa"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -452,7 +451,7 @@ func TestAdversarial_PathTraversalSessionID(t *testing.T) {
 // 3. Multiple independent `Engine` instances writing concurrently to the same WAL file synchronize via `syscall.Flock`.
 func TestCNJ06_WALNoFollowSymlinkGuard0600AndCrossEngineFlock(t *testing.T) {
 	tmpDir := t.TempDir()
-	_, priv, _ := ed25519.GenerateKey(rand.Reader)
+	priv, _ := mldsa.GenerateKey(mldsa.MLDSA87())
 
 	// 1. Symlink attack on session WAL file MUST fail closed
 	victimFile := filepath.Join(tmpDir, "victim.txt")
@@ -539,7 +538,8 @@ func TestCNJ06_WALNoFollowSymlinkGuard0600AndCrossEngineFlock(t *testing.T) {
 // TestCNJ07_LengthPrefixedSigningInputPreventsDelimiterCollision verifies `|` field boundary
 // shifts can never collide in `SignedIntentReceipt.SigningInput()` or `ComputeArgumentDigest`.
 func TestCNJ07_LengthPrefixedSigningInputPreventsDelimiterCollision(t *testing.T) {
-	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	priv, _ := mldsa.GenerateKey(mldsa.MLDSA87())
+	pub := priv.PublicKey()
 	ts := time.Unix(1700000000, 123456789).UTC()
 
 	r1 := &SignedIntentReceipt{

@@ -2,12 +2,13 @@ package main
 
 import (
 	"context"
-	"crypto/ed25519"
+	"crypto/mldsa"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -24,56 +25,149 @@ import (
 	"github.com/bonjoski/conjoiner/pkg/version"
 )
 
-// RootKeyStorage stores or simulates local broker signing key.
+// RootKeyStorage stores or simulates the local ML-DSA-87 broker signing key.
 type RootKeyStorage struct {
-	PrivateKey ed25519.PrivateKey
-	PublicKey  ed25519.PublicKey
+	PrivateKey *mldsa.PrivateKey
+	PublicKey  *mldsa.PublicKey
+}
+
+func loadOrCreateBrokerKeyFile(dir string) (*RootKeyStorage, error) {
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return nil, fmt.Errorf("failed creating broker key directory %s: %w", dir, err)
+	}
+	dirInfo, err := os.Lstat(dir)
+	if err != nil {
+		return nil, fmt.Errorf("failed stating broker key directory %s: %w", dir, err)
+	}
+	if dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
+		return nil, fmt.Errorf("refusing symlinked or non-directory broker key path %s", dir)
+	}
+
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, fmt.Errorf("failed confining broker key directory %s: %w", dir, err)
+	}
+	defer func() { _ = root.Close() }()
+
+	const keyName = "broker.mldsa87.key"
+
+	readExisting := func() (*RootKeyStorage, error) {
+		lfi, lerr := root.Lstat(keyName)
+		if lerr != nil {
+			return nil, lerr
+		}
+		if lfi.Mode()&os.ModeSymlink != 0 || !lfi.Mode().IsRegular() {
+			return nil, fmt.Errorf("refusing symlinked or non-regular broker key %s", filepath.Join(dir, keyName))
+		}
+		f, oerr := root.OpenFile(keyName, os.O_RDONLY|openNoFollowFlag, 0)
+		if oerr != nil {
+			return nil, fmt.Errorf("failed opening broker key %s: %w", filepath.Join(dir, keyName), oerr)
+		}
+		defer func() { _ = f.Close() }()
+
+		fdInfo, serr := f.Stat()
+		if serr != nil {
+			return nil, fmt.Errorf("failed stating broker key fd: %w", serr)
+		}
+		if !fdInfo.Mode().IsRegular() || !os.SameFile(lfi, fdInfo) {
+			return nil, fmt.Errorf("refusing broker key whose file identity changed during open")
+		}
+		if fdInfo.Mode().Perm() != 0600 {
+			return nil, fmt.Errorf("refusing broker key %s with insecure permissions %04o (expected 0600)", filepath.Join(dir, keyName), fdInfo.Mode().Perm())
+		}
+
+		data, rerr := io.ReadAll(io.LimitReader(f, token.MLDSA87SeedSize+1))
+		if rerr != nil {
+			return nil, fmt.Errorf("failed reading broker key: %w", rerr)
+		}
+		defer clear(data)
+		if len(data) != token.MLDSA87SeedSize {
+			return nil, fmt.Errorf("corrupt broker key %s: expected %d-byte ML-DSA-87 seed, got %d bytes", filepath.Join(dir, keyName), token.MLDSA87SeedSize, len(data))
+		}
+		priv, kerr := mldsa.NewPrivateKey(mldsa.MLDSA87(), data)
+		if kerr != nil {
+			return nil, fmt.Errorf("failed instantiating ML-DSA-87 broker key: %w", kerr)
+		}
+		return &RootKeyStorage{PrivateKey: priv, PublicKey: priv.PublicKey()}, nil
+	}
+
+	if ks, rerr := readExisting(); rerr == nil {
+		return ks, nil
+	} else if !errors.Is(rerr, os.ErrNotExist) {
+		return nil, rerr
+	}
+
+	// Atomically create a new 32-byte ML-DSA-87 seed via O_CREATE|O_EXCL|O_NOFOLLOW.
+	// Write seed to a unique sibling temp file and hard-link/rename or write under O_EXCL so
+	// N=8 concurrent cold starts never clobber each other or read a half-written seed.
+	priv, err := mldsa.GenerateKey(mldsa.MLDSA87())
+	if err != nil {
+		return nil, fmt.Errorf("failed generating ML-DSA-87 broker key: %w", err)
+	}
+	seed := priv.Bytes()
+	defer clear(seed)
+
+	tmpSuffix, err := token.GenerateRandomJTI()
+	if err != nil {
+		return nil, fmt.Errorf("failed generating temp broker key suffix: %w", err)
+	}
+	tmpName := ".broker.mldsa87.key." + tmpSuffix + ".tmp"
+	tf, err := root.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY|openNoFollowFlag, 0600)
+	if err != nil {
+		return nil, fmt.Errorf("failed creating temp broker key file: %w", err)
+	}
+	if _, werr := tf.Write(seed); werr != nil {
+		_ = tf.Close()
+		_ = root.Remove(tmpName)
+		return nil, fmt.Errorf("failed writing temp broker key seed: %w", werr)
+	}
+	if serr := tf.Sync(); serr != nil {
+		_ = tf.Close()
+		_ = root.Remove(tmpName)
+		return nil, fmt.Errorf("failed syncing temp broker key seed: %w", serr)
+	}
+	if cerr := tf.Close(); cerr != nil {
+		_ = root.Remove(tmpName)
+		return nil, fmt.Errorf("failed closing temp broker key file: %w", cerr)
+	}
+
+	// Atomically publish only if broker.mldsa87.key still does not exist (hard link fails with EEXIST on race).
+	if lerr := root.Link(tmpName, keyName); lerr != nil {
+		_ = root.Remove(tmpName)
+		if errors.Is(lerr, os.ErrExist) {
+			return readExisting()
+		}
+		return nil, fmt.Errorf("failed publishing broker key %s: %w", filepath.Join(dir, keyName), lerr)
+	}
+	_ = root.Remove(tmpName)
+	return &RootKeyStorage{PrivateKey: priv, PublicKey: priv.PublicKey()}, nil
 }
 
 func getOrGenerateBrokerKeys() (*RootKeyStorage, error) {
-	// 1. Check environment variable
+	// 1. Check environment variable (base64-encoded 32-byte ML-DSA-87 seed)
 	privBase64 := os.Getenv("CONJOINER_ROOT_KEY")
 	if privBase64 != "" {
-		privBytes, err := base64.StdEncoding.DecodeString(privBase64)
+		seed, err := base64.StdEncoding.DecodeString(strings.TrimSpace(privBase64))
 		if err != nil {
 			return nil, fmt.Errorf("failed decoding CONJOINER_ROOT_KEY: %w", err)
 		}
-		if len(privBytes) != ed25519.PrivateKeySize {
-			return nil, fmt.Errorf("invalid CONJOINER_ROOT_KEY length %d", len(privBytes))
+		defer clear(seed)
+		if len(seed) != token.MLDSA87SeedSize {
+			return nil, fmt.Errorf("invalid CONJOINER_ROOT_KEY seed length %d (expected %d)", len(seed), token.MLDSA87SeedSize)
 		}
-		priv := ed25519.PrivateKey(privBytes)
-		pub := priv.Public().(ed25519.PublicKey)
-		return &RootKeyStorage{PrivateKey: priv, PublicKey: pub}, nil
+		priv, err := mldsa.NewPrivateKey(mldsa.MLDSA87(), seed)
+		if err != nil {
+			return nil, fmt.Errorf("failed instantiating ML-DSA-87 key from CONJOINER_ROOT_KEY: %w", err)
+		}
+		return &RootKeyStorage{PrivateKey: priv, PublicKey: priv.PublicKey()}, nil
 	}
 
-	// 2. Check local user directory ~/.conjoiner/broker.key
+	// 2. Load or atomically initialize ~/.conjoiner/broker.mldsa87.key fail-closed
 	home, err := os.UserHomeDir()
-	if err == nil {
-		dir := home + "/.conjoiner"
-		keyPath := dir + "/broker.key"
-		if data, err := os.ReadFile(keyPath); err == nil && len(data) == ed25519.PrivateKeySize {
-			priv := ed25519.PrivateKey(data)
-			pub := priv.Public().(ed25519.PublicKey)
-			return &RootKeyStorage{PrivateKey: priv, PublicKey: pub}, nil
-		}
-
-		// Generate and persist with strict 0600 permissions
-		pub, priv, err := ed25519.GenerateKey(nil)
-		if err == nil {
-			if err := os.MkdirAll(dir, 0700); err == nil {
-				if err := os.WriteFile(keyPath, priv, 0600); err == nil {
-					return &RootKeyStorage{PrivateKey: priv, PublicKey: pub}, nil
-				}
-			}
-		}
+	if err != nil || strings.TrimSpace(home) == "" {
+		return nil, fmt.Errorf("cannot resolve user home directory for broker key storage: %w", err)
 	}
-
-	// 3. Fallback: Generate ephemeral in-memory broker key
-	pub, priv, err := ed25519.GenerateKey(nil)
-	if err != nil {
-		return nil, fmt.Errorf("failed generating fallback broker key: %w", err)
-	}
-	return &RootKeyStorage{PrivateKey: priv, PublicKey: pub}, nil
+	return loadOrCreateBrokerKeyFile(filepath.Join(home, ".conjoiner"))
 }
 
 func getRevocationsFilePath() string {
@@ -176,7 +270,7 @@ Commands:
               verify    --token <jwt>
               revoke    --jti <id> [--reason <reason>] [--ttl <duration>]
   dpop      Manage ephemeral DPoP keypairs and proofs
-              keygen    Generate an ephemeral Ed25519 DPoP keypair
+              keygen    Generate an ephemeral ML-DSA-87 (FIPS 204) DPoP keypair
   gate      Deterministic policy gateway execution
               exec      --token <jwt> --dpop <proof> --tool <tool> --action <action> [--workflow-manifest <path>] [-- <args...>]
   mandate   Compile natural language security mandates into capability scopes
@@ -263,8 +357,9 @@ func handleTokenCommand(args []string) {
 			"cnf":          tok.CNF,
 			"dpop_key": map[string]string{
 				"thumbprint": dpopKey.Thumbprint(),
-				"jwk_x":      dpopKey.JWK().X,
-				"priv":       base64.RawURLEncoding.EncodeToString(dpopKey.PrivateKey),
+				"alg":        dpopKey.JWK().Alg,
+				"jwk_pub":    dpopKey.JWK().Pub,
+				"priv":       base64.RawURLEncoding.EncodeToString(dpopKey.PrivateKey.Bytes()),
 			},
 		}
 
@@ -302,15 +397,14 @@ func handleTokenCommand(args []string) {
 				if parentProof == "" {
 					if dkMap, ok := parsed["dpop_key"].(map[string]any); ok {
 						if privB64, ok := dkMap["priv"].(string); ok && privB64 != "" {
-							if privBytes, decErr := base64.RawURLEncoding.DecodeString(privB64); decErr == nil && len(privBytes) == ed25519.PrivateKeySize {
-								parentKey := &token.DPoPKey{
-									PrivateKey: ed25519.PrivateKey(privBytes),
-									PublicKey:  ed25519.PrivateKey(privBytes).Public().(ed25519.PublicKey),
+							if seedBytes, decErr := base64.RawURLEncoding.DecodeString(privB64); decErr == nil {
+								if parentKey, keyErr := token.NewDPoPKeyFromSeed(seedBytes); keyErr == nil {
+									if p, pErr := parentKey.CreateProof("POST", exchangeURI, parentJWT); pErr == nil {
+										parentProof = p
+									}
+									parentKey.Zeroize()
 								}
-								if p, pErr := parentKey.CreateProof("POST", exchangeURI, parentJWT); pErr == nil {
-									parentProof = p
-								}
-								parentKey.Zeroize()
+								clear(seedBytes)
 							}
 						}
 					}
@@ -466,8 +560,8 @@ func handleDPoPCommand(args []string) {
 		}
 		out := map[string]string{
 			"kty":        key.JWK().Kty,
-			"crv":        key.JWK().Crv,
-			"x":          key.JWK().X,
+			"alg":        key.JWK().Alg,
+			"pub":        key.JWK().Pub,
 			"thumbprint": key.Thumbprint(),
 		}
 		enc, _ := json.MarshalIndent(out, "", "  ")
@@ -768,7 +862,7 @@ func handleMCPShimCommand(args []string) {
 		allowedScopes = strings.Split(*scopeFlag, ",")
 	}
 
-	var brokerPubKey ed25519.PublicKey
+	var brokerPubKey *mldsa.PublicKey
 	if *tokenFlag != "" || os.Getenv("CONJOINER_TOKEN") != "" {
 		if keys, kErr := getOrGenerateBrokerKeys(); kErr == nil {
 			brokerPubKey = keys.PublicKey
@@ -985,8 +1079,9 @@ func handleAgentPassCommand(args []string) {
 			if dpopKey != nil {
 				output["dpop_key"] = map[string]string{
 					"thumbprint": dpopKey.Thumbprint(),
-					"jwk_x":      dpopKey.JWK().X,
-					"priv":       base64.RawURLEncoding.EncodeToString(dpopKey.PrivateKey),
+					"alg":        dpopKey.JWK().Alg,
+					"jwk_pub":    dpopKey.JWK().Pub,
+					"priv":       base64.RawURLEncoding.EncodeToString(dpopKey.PrivateKey.Bytes()),
 				}
 			}
 			enc, _ := json.MarshalIndent(output, "", "  ")
@@ -1057,8 +1152,9 @@ func handleAgentPassCommand(args []string) {
 			if dpopKey != nil {
 				output["dpop_key"] = map[string]string{
 					"thumbprint": dpopKey.Thumbprint(),
-					"jwk_x":      dpopKey.JWK().X,
-					"priv":       base64.RawURLEncoding.EncodeToString(dpopKey.PrivateKey),
+					"alg":        dpopKey.JWK().Alg,
+					"jwk_pub":    dpopKey.JWK().Pub,
+					"priv":       base64.RawURLEncoding.EncodeToString(dpopKey.PrivateKey.Bytes()),
 				}
 			}
 			enc, _ := json.MarshalIndent(output, "", "  ")

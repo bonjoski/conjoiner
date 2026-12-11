@@ -1,8 +1,10 @@
 package token
 
 import (
-	"crypto/ed25519"
+	"encoding/base64"
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 )
@@ -89,8 +91,8 @@ func TestDPoPKeyZeroization(t *testing.T) {
 		t.Fatalf("failed to generate key: %v", err)
 	}
 
-	if len(key.PrivateKey) != ed25519.PrivateKeySize {
-		t.Fatalf("expected private key size %d, got %d", ed25519.PrivateKeySize, len(key.PrivateKey))
+	if len(key.PrivateKey.Bytes()) != MLDSA87SeedSize {
+		t.Fatalf("expected ML-DSA-87 seed size %d, got %d", MLDSA87SeedSize, len(key.PrivateKey.Bytes()))
 	}
 
 	key.Zeroize()
@@ -180,5 +182,93 @@ func TestDeriveDPoPSubkey(t *testing.T) {
 	_, err = DeriveDPoPSubkey([]byte("short"), sessionID, 1)
 	if err == nil {
 		t.Fatal("Expected short key < 16 bytes to fail")
+	}
+}
+
+func TestCNSA2CompactDPoPAndAdversarialGuards(t *testing.T) {
+	key, err := GenerateDPoPKey()
+	if err != nil {
+		t.Fatalf("GenerateDPoPKey: %v", err)
+	}
+	reg := NewMemoryDPoPKeyRegistry()
+	kid, err := reg.Register(key.PublicKey)
+	if err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+
+	now := time.Now().UTC()
+	cache := NewMemoryReplayCache()
+
+	// 1. kid-compact ML-DSA-87 DPoP proof (~6.4 KiB, well below 8 KiB HTTP header comfort margin & 16 KiB cap)
+	compactProof, err := key.CreateCompactProof("EXEC", "tool://git", "tok-abc", "nonce-123")
+	if err != nil {
+		t.Fatalf("CreateCompactProof: %v", err)
+	}
+	if len(compactProof) > 8*1024 {
+		t.Fatalf("expected compact ML-DSA-87 DPoP proof <= 8 KiB, got %d bytes", len(compactProof))
+	}
+	_, resolvedJWK, err := ValidateProofWithKeyResolver(compactProof, "EXEC", "tool://git", "tok-abc", "nonce-123", 30*time.Second, cache, now, reg)
+	if err != nil {
+		t.Fatalf("ValidateProofWithKeyResolver(compact) failed: %v", err)
+	}
+	if resolvedJWK.Thumbprint() != kid {
+		t.Fatalf("thumbprint mismatch: got %s, want %s", resolvedJWK.Thumbprint(), kid)
+	}
+
+	// 2. Without resolver, kid-compact proof must fail closed
+	compactProof2, _ := key.CreateCompactProof("EXEC", "tool://git", "tok-abc", "")
+	if _, _, err := ValidateProof(compactProof2, "EXEC", "tool://git", "tok-abc", 30*time.Second, cache, now); !errors.Is(err, ErrInvalidJWK) {
+		t.Fatalf("expected ErrInvalidJWK without resolver, got %v", err)
+	}
+
+	// 3. Oversized >16 KiB DPoP proof must be rejected pre-decode (DoS bound)
+	hugeProof := strings.Repeat("A", MaxDPoPHeaderBytes+1)
+	if _, _, err := ValidateProof(hugeProof, "EXEC", "tool://git", "", 30*time.Second, cache, now); !errors.Is(err, ErrDPoPProofTooLarge) {
+		t.Fatalf("expected ErrDPoPProofTooLarge, got %v", err)
+	}
+
+	// 4. Embedded newline in DPoP proof must fail closed
+	fullProof, _ := key.CreateProof("EXEC", "tool://git", "tok-abc")
+	nlProof := fullProof[:20] + "\n" + fullProof[20:]
+	if _, _, err := ValidateProof(nlProof, "EXEC", "tool://git", "tok-abc", 30*time.Second, cache, now); !errors.Is(err, ErrInvalidDPoPProof) {
+		t.Fatalf("expected ErrInvalidDPoPProof for newline-injected proof, got %v", err)
+	}
+
+	// 5. Downgrade attack: forged header claiming EdDSA or ML-DSA-65 with wrong-size signature MUST fail closed
+	for _, downgradedAlg := range []string{"EdDSA", "ML-DSA-65"} {
+		badHdr := base64.RawURLEncoding.EncodeToString([]byte(`{"typ":"dpop+jwt","alg":"` + downgradedAlg + `","kid":"` + kid + `"}`))
+		badPay := base64.RawURLEncoding.EncodeToString([]byte(`{"jti":"downgrade-1","htm":"EXEC","htu":"tool://git","iat":` + fmt.Sprintf("%d", now.Unix()) + `}`))
+		badSig := base64.RawURLEncoding.EncodeToString(make([]byte, MLDSA87SignatureSize))
+		if _, _, err := ValidateProofWithKeyResolver(badHdr+"."+badPay+"."+badSig, "EXEC", "tool://git", "", "", 30*time.Second, cache, now, reg); !errors.Is(err, ErrUnsupportedAlgorithm) {
+			t.Fatalf("expected ErrUnsupportedAlgorithm for downgraded alg %q, got %v", downgradedAlg, err)
+		}
+	}
+	// Wrong signature length (e.g. 3309-byte ML-DSA-65 sig) MUST fail closed before Verify
+	parts := strings.Split(compactProof, ".")
+	shortSig := base64.RawURLEncoding.EncodeToString(make([]byte, 3309))
+	if _, _, err := ValidateProofWithKeyResolver(parts[0]+"."+parts[1]+"."+shortSig, "EXEC", "tool://git", "tok-abc", "nonce-123", 30*time.Second, cache, now, reg); !errors.Is(err, ErrInvalidDPoPProof) {
+		t.Fatalf("expected ErrInvalidDPoPProof for wrong-length signature, got %v", err)
+	}
+
+	// 6. Bounded MemoryDPoPKeyRegistry enforces maxEntries eviction & Unregister
+	bounded := NewBoundedMemoryDPoPKeyRegistry(2)
+	k1, _ := GenerateDPoPKey()
+	k2, _ := GenerateDPoPKey()
+	k3, _ := GenerateDPoPKey()
+	kid1, _ := bounded.Register(k1.PublicKey)
+	kid2, _ := bounded.Register(k2.PublicKey)
+	kid3, _ := bounded.Register(k3.PublicKey)
+	if bounded.Len() != 2 {
+		t.Fatalf("expected bounded registry len=2, got %d", bounded.Len())
+	}
+	if _, ok := bounded.ResolveDPoPKey(kid1); ok {
+		t.Fatalf("expected oldest kid %s to be evicted", kid1)
+	}
+	bounded.Unregister(kid2)
+	if bounded.Len() != 1 {
+		t.Fatalf("expected len=1 after Unregister(%s), got %d", kid2, bounded.Len())
+	}
+	if _, ok := bounded.ResolveDPoPKey(kid3); !ok {
+		t.Fatalf("expected newest kid %s to remain registered", kid3)
 	}
 }

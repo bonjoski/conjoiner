@@ -3,8 +3,8 @@ package ledger
 import (
 	"bufio"
 	"bytes"
-	"crypto/ed25519"
-	"crypto/sha256"
+	"crypto/mldsa"
+	"crypto/sha512"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -47,7 +47,7 @@ func SanitizeSessionID(sessionID string) string {
 	}
 
 	if hadUnsafe || len(trimmed) > 64 {
-		sum := sha256.Sum256([]byte(trimmed))
+		sum := sha512.Sum512([]byte(trimmed))
 		res = res + "-" + hex.EncodeToString(sum[:8])
 	}
 	return res
@@ -112,7 +112,7 @@ type sessionWAL struct {
 	sessionID  string
 	filePath   string
 	file       *os.File
-	pubKey     ed25519.PublicKey
+	pubKey     *mldsa.PublicKey
 	lastSeq    uint64
 	lastHash   string
 	lastOffset int64
@@ -122,7 +122,7 @@ type sessionWAL struct {
 }
 
 // newSessionWAL constructs or opens a partitioned session WAL.
-func newSessionWAL(sessionID, baseDir string, inMemory, syncWrites bool, pubKey ed25519.PublicKey) (*sessionWAL, error) {
+func newSessionWAL(sessionID, baseDir string, inMemory, syncWrites bool, pubKey *mldsa.PublicKey) (*sessionWAL, error) {
 	cleanSessionID := SanitizeSessionID(sessionID)
 	s := &sessionWAL{
 		sessionID:  cleanSessionID,
@@ -213,7 +213,7 @@ func (s *sessionWAL) refreshFromDiskLocked() error {
 }
 
 // Append creates, signs, and appends a new receipt to the session WAL under exclusive flock.
-func (s *sessionWAL) Append(intent IntentRecord, privKey ed25519.PrivateKey) (*SignedIntentReceipt, error) {
+func (s *sessionWAL) Append(intent IntentRecord, privKey *mldsa.PrivateKey) (*SignedIntentReceipt, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -317,8 +317,8 @@ func (s *sessionWAL) Close() error {
 }
 
 // VerifyWAL reads a newline-delimited JSON stream of receipts, verifying sequence monotonicity,
-// session consistency, hash-chain continuity, and Ed25519 signature integrity.
-func VerifyWAL(reader io.Reader, pubKey ed25519.PublicKey) ([]*SignedIntentReceipt, error) {
+// session consistency, hash-chain continuity, and ML-DSA-87 signature integrity.
+func VerifyWAL(reader io.Reader, pubKey *mldsa.PublicKey) ([]*SignedIntentReceipt, error) {
 	scanner := bufio.NewScanner(reader)
 	buf := make([]byte, 64*1024)
 	scanner.Buffer(buf, 2*1024*1024)

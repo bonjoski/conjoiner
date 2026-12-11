@@ -1,16 +1,22 @@
 package ledger
 
 import (
-	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/rand"
-	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"hash"
+	"strings"
 	"time"
+)
+
+const (
+	// MLDSA87SignatureSize is the exact byte length of a FIPS 204 ML-DSA-87 signature.
+	MLDSA87SignatureSize = 4627
 )
 
 var (
@@ -28,8 +34,8 @@ var (
 	ErrCorruptedWAL = errors.New("corrupted WAL entry")
 )
 
-// GenesisPrevHash is the initial prev_hash for sequence 1.
-const GenesisPrevHash = "0000000000000000000000000000000000000000000000000000000000000000"
+// GenesisPrevHash is the initial SHA-512 prev_hash for sequence 1 (128 hex zeros).
+const GenesisPrevHash = "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
 
 // PolicyVerdict defines the outcome of policy evaluation.
 type PolicyVerdict string
@@ -77,10 +83,10 @@ type SignedIntentReceipt struct {
 	ReceiptSignature string        `json:"receipt_sig"`
 }
 
-// SigningInput computes the unambiguous uint64 big-endian length-prefixed canonical digest of the receipt (CNJ-07).
+// SigningInput computes the unambiguous uint64 big-endian length-prefixed SHA-512 canonical digest of the receipt.
 func (r *SignedIntentReceipt) SigningInput() []byte {
-	h := sha256.New()
-	writeLenPrefixedString(h, "conjoiner:sir:v2")
+	h := sha512.New()
+	writeLenPrefixedString(h, "conjoiner:sir:v3")
 	writeLenPrefixedString(h, r.ReceiptID)
 	writeUint64BE(h, r.SequenceNumber)
 	writeLenPrefixedString(h, r.PrevReceiptHash)
@@ -96,39 +102,54 @@ func (r *SignedIntentReceipt) SigningInput() []byte {
 	return h.Sum(nil)
 }
 
-// Sign signs the receipt with Conjoiner's Ed25519 private key.
-func (r *SignedIntentReceipt) Sign(privKey ed25519.PrivateKey) error {
-	if len(privKey) != ed25519.PrivateKeySize {
-		return errors.New("invalid private key size: expected ed25519.PrivateKey")
+// Sign signs the receipt with Conjoiner's ML-DSA-87 private key.
+func (r *SignedIntentReceipt) Sign(privKey *mldsa.PrivateKey) error {
+	if privKey == nil {
+		return errors.New("invalid private key: expected ML-DSA-87 private key")
 	}
-	sig := ed25519.Sign(privKey, r.SigningInput())
+	if privKey.PublicKey().Parameters() != mldsa.MLDSA87() {
+		return errors.New("invalid private key: expected ML-DSA-87 parameters")
+	}
+	sig, err := privKey.Sign(nil, r.SigningInput(), nil)
+	if err != nil {
+		return fmt.Errorf("failed signing receipt with ML-DSA-87: %w", err)
+	}
 	r.ReceiptSignature = base64.RawURLEncoding.EncodeToString(sig)
 	return nil
 }
 
-// Verify verifies the receipt's Ed25519 signature against Conjoiner's public key.
-func (r *SignedIntentReceipt) Verify(pubKey ed25519.PublicKey) error {
-	if len(pubKey) != ed25519.PublicKeySize {
-		return errors.New("invalid public key size: expected ed25519.PublicKey")
+// Verify verifies the receipt's ML-DSA-87 signature against Conjoiner's public key.
+func (r *SignedIntentReceipt) Verify(pubKey *mldsa.PublicKey) error {
+	if pubKey == nil {
+		return errors.New("invalid public key: expected ML-DSA-87 public key")
+	}
+	if pubKey.Parameters() != mldsa.MLDSA87() {
+		return errors.New("invalid public key: expected ML-DSA-87 parameters")
 	}
 	if r.ReceiptSignature == "" {
 		return ErrMissingSignature
+	}
+	if strings.ContainsAny(r.ReceiptSignature, "\r\n") {
+		return fmt.Errorf("%w: signature contains line breaks", ErrInvalidSignature)
 	}
 	sigBytes, err := base64.RawURLEncoding.DecodeString(r.ReceiptSignature)
 	if err != nil {
 		return fmt.Errorf("%w: invalid signature encoding: %w", ErrInvalidSignature, err)
 	}
-	if !ed25519.Verify(pubKey, r.SigningInput(), sigBytes) {
+	if len(sigBytes) != MLDSA87SignatureSize {
+		return ErrInvalidSignature
+	}
+	if err := mldsa.Verify(pubKey, r.SigningInput(), sigBytes, nil); err != nil {
 		return ErrInvalidSignature
 	}
 	return nil
 }
 
-// Hash computes the cryptographic SHA-256 hash of this receipt including its signature.
+// Hash computes the cryptographic SHA-512 hash of this receipt including its signature.
 // This hash serves as the PrevReceiptHash for the next receipt in the session chain.
 func (r *SignedIntentReceipt) Hash() string {
-	h := sha256.New()
-	writeLenPrefixedString(h, "conjoiner:sir-hash:v2")
+	h := sha512.New()
+	writeLenPrefixedString(h, "conjoiner:sir-hash:v3")
 	writeLenPrefixedBytes(h, r.SigningInput())
 	writeLenPrefixedString(h, r.ReceiptSignature)
 	return hex.EncodeToString(h.Sum(nil))
@@ -159,14 +180,14 @@ func (crp *CryptographicRejectionProof) Error() string {
 		crp.Verdict, crp.Reason, receiptID, seq)
 }
 
-// SigningInput computes the unambiguous length-prefixed canonical digest of the rejection proof.
+// SigningInput computes the unambiguous length-prefixed SHA-512 canonical digest of the rejection proof.
 func (crp *CryptographicRejectionProof) SigningInput() []byte {
 	receiptHash := ""
 	if crp.Receipt != nil {
 		receiptHash = crp.Receipt.Hash()
 	}
-	h := sha256.New()
-	writeLenPrefixedString(h, "conjoiner:crp:v2")
+	h := sha512.New()
+	writeLenPrefixedString(h, "conjoiner:crp:v3")
 	writeLenPrefixedString(h, receiptHash)
 	writeLenPrefixedString(h, string(crp.Verdict))
 	writeLenPrefixedString(h, crp.Reason)
@@ -174,18 +195,24 @@ func (crp *CryptographicRejectionProof) SigningInput() []byte {
 	return h.Sum(nil)
 }
 
-// Sign signs the rejection proof with Conjoiner's Ed25519 private key.
-func (crp *CryptographicRejectionProof) Sign(privKey ed25519.PrivateKey) error {
-	if len(privKey) != ed25519.PrivateKeySize {
-		return errors.New("invalid private key size: expected ed25519.PrivateKey")
+// Sign signs the rejection proof with Conjoiner's ML-DSA-87 private key.
+func (crp *CryptographicRejectionProof) Sign(privKey *mldsa.PrivateKey) error {
+	if privKey == nil {
+		return errors.New("invalid private key: expected ML-DSA-87 private key")
 	}
-	sig := ed25519.Sign(privKey, crp.SigningInput())
+	if privKey.PublicKey().Parameters() != mldsa.MLDSA87() {
+		return errors.New("invalid private key: expected ML-DSA-87 parameters")
+	}
+	sig, err := privKey.Sign(nil, crp.SigningInput(), nil)
+	if err != nil {
+		return fmt.Errorf("failed signing rejection proof with ML-DSA-87: %w", err)
+	}
 	crp.ProofSignature = base64.RawURLEncoding.EncodeToString(sig)
 	return nil
 }
 
-// Verify verifies the rejection proof and its underlying receipt.
-func (crp *CryptographicRejectionProof) Verify(pubKey ed25519.PublicKey) error {
+// Verify verifies the rejection proof and its underlying receipt using ML-DSA-87.
+func (crp *CryptographicRejectionProof) Verify(pubKey *mldsa.PublicKey) error {
 	if crp.Receipt == nil {
 		return errors.New("nil receipt in rejection proof")
 	}
@@ -198,11 +225,23 @@ func (crp *CryptographicRejectionProof) Verify(pubKey ed25519.PublicKey) error {
 	if crp.ProofSignature == "" {
 		return ErrMissingSignature
 	}
+	if strings.ContainsAny(crp.ProofSignature, "\r\n") {
+		return fmt.Errorf("%w: proof signature contains line breaks", ErrInvalidSignature)
+	}
 	sigBytes, err := base64.RawURLEncoding.DecodeString(crp.ProofSignature)
 	if err != nil {
 		return fmt.Errorf("%w: invalid proof signature encoding: %w", ErrInvalidSignature, err)
 	}
-	if !ed25519.Verify(pubKey, crp.SigningInput(), sigBytes) {
+	if len(sigBytes) != MLDSA87SignatureSize {
+		return ErrInvalidSignature
+	}
+	if pubKey == nil {
+		return ErrInvalidSignature
+	}
+	if pubKey.Parameters() != mldsa.MLDSA87() {
+		return ErrInvalidSignature
+	}
+	if err := mldsa.Verify(pubKey, crp.SigningInput(), sigBytes, nil); err != nil {
 		return ErrInvalidSignature
 	}
 	return nil
@@ -249,10 +288,10 @@ func ExtractRejectionProof(err error) *CryptographicRejectionProof {
 	return nil
 }
 
-// ComputeArgumentDigest computes the unambiguous length-prefixed SHA-256 digest of invocation arguments.
+// ComputeArgumentDigest computes the unambiguous length-prefixed SHA-512 digest of invocation arguments.
 func ComputeArgumentDigest(toolName, action, resource string, args []string) string {
-	h := sha256.New()
-	writeLenPrefixedString(h, "conjoiner:args:v2")
+	h := sha512.New()
+	writeLenPrefixedString(h, "conjoiner:args:v3")
 	writeLenPrefixedString(h, toolName)
 	writeLenPrefixedString(h, action)
 	writeLenPrefixedString(h, resource)

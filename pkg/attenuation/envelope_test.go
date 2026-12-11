@@ -1,22 +1,23 @@
 package attenuation
 
 import (
-	"crypto/ed25519"
-	"crypto/rand"
+	"crypto/mldsa"
 	"testing"
 	"time"
 )
 
 func TestDelegationEnvelope(t *testing.T) {
-	parentPub, parentPriv, err := ed25519.GenerateKey(rand.Reader)
+	parentPriv, err := mldsa.GenerateKey(mldsa.MLDSA87())
 	if err != nil {
 		t.Fatalf("failed generating parent keypair: %v", err)
 	}
+	parentPub := parentPriv.PublicKey()
 
-	childPub, _, err := ed25519.GenerateKey(rand.Reader)
+	childPriv, err := mldsa.GenerateKey(mldsa.MLDSA87())
 	if err != nil {
 		t.Fatalf("failed generating child keypair: %v", err)
 	}
+	childPub := childPriv.PublicKey()
 
 	parentScopes, err := NewScopeSet("fs:read:/tmp/workspace", "tool:exec:git:*")
 	if err != nil {
@@ -48,8 +49,8 @@ func TestDelegationEnvelope(t *testing.T) {
 	}
 
 	// Verify with wrong public key fails
-	wrongPub, _, _ := ed25519.GenerateKey(rand.Reader)
-	if err := env.Verify(wrongPub, now); err == nil {
+	wrongPriv, _ := mldsa.GenerateKey(mldsa.MLDSA87())
+	if err := env.Verify(wrongPriv.PublicKey(), now); err == nil {
 		t.Fatalf("expected error verifying with wrong public key, got nil")
 	}
 
@@ -62,9 +63,12 @@ func TestDelegationEnvelope(t *testing.T) {
 
 func TestDelegationChainMonotonicDecay(t *testing.T) {
 	// Root -> Agent1 -> Agent2
-	rootPub, rootPriv, _ := ed25519.GenerateKey(rand.Reader)
-	agent1Pub, agent1Priv, _ := ed25519.GenerateKey(rand.Reader)
-	agent2Pub, _, _ := ed25519.GenerateKey(rand.Reader)
+	rootPriv, _ := mldsa.GenerateKey(mldsa.MLDSA87())
+	rootPub := rootPriv.PublicKey()
+	agent1Priv, _ := mldsa.GenerateKey(mldsa.MLDSA87())
+	agent1Pub := agent1Priv.PublicKey()
+	agent2Priv, _ := mldsa.GenerateKey(mldsa.MLDSA87())
+	agent2Pub := agent2Priv.PublicKey()
 
 	rootScopes, _ := NewScopeSet("fs:read:/tmp/workspace", "tool:exec:git:*")
 	agent1Scopes, _ := NewScopeSet("fs:read:/tmp/workspace/pkg", "tool:exec:git:*")

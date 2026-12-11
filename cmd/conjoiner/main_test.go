@@ -3,12 +3,12 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
+	"crypto/mldsa"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -90,10 +90,11 @@ func TestEndToEndLifecycle_ZeroBackgroundWorkloadIdentityWorkflowScopeSanitizer(
 	manifestPath := filepath.Join(tmpDir, "code_review_manifest.json")
 
 	// Step 1: Workload Identity Minting with JTI
-	brokerPub, brokerPriv, err := ed25519.GenerateKey(rand.Reader)
+	brokerPriv, err := mldsa.GenerateKey(mldsa.MLDSA87())
 	if err != nil {
 		t.Fatalf("failed generating broker keypair: %v", err)
 	}
+	brokerPub := brokerPriv.PublicKey()
 
 	dpopKey, err := token.GenerateDPoPKey()
 	if err != nil {
@@ -346,4 +347,61 @@ func TestAgentPass_CLIEndToEndLifecycle(t *testing.T) {
 	}
 
 	_ = rootSigned
+}
+
+func TestLoadOrCreateBrokerKeyFile_FailClosedSymlinkPermsAndColdStartRace(t *testing.T) {
+	// 1. Symlinked broker.mldsa87.key MUST fail closed without clobbering victim
+	symDir := t.TempDir()
+	victim := filepath.Join(symDir, "victim.txt")
+	if err := os.WriteFile(victim, []byte("KEEP-ME"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(victim, filepath.Join(symDir, "broker.mldsa87.key")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadOrCreateBrokerKeyFile(symDir); err == nil {
+		t.Fatal("expected symlinked broker.mldsa87.key to fail closed")
+	}
+	gotVictim, err := os.ReadFile(victim)
+	if err != nil || string(gotVictim) != "KEEP-ME" {
+		t.Fatalf("victim file was modified through symlink: %q err=%v", string(gotVictim), err)
+	}
+
+	// 2. Existing 0644 broker.mldsa87.key MUST fail closed without truncating/overwriting
+	permDir := t.TempDir()
+	badKey := filepath.Join(permDir, "broker.mldsa87.key")
+	if err := os.WriteFile(badKey, bytes.Repeat([]byte("X"), token.MLDSA87SeedSize), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadOrCreateBrokerKeyFile(permDir); err == nil {
+		t.Fatal("expected 0644 broker.mldsa87.key to fail closed")
+	}
+
+	// 3. N=8 concurrent cold-start calls MUST converge on the exact same ML-DSA-87 broker key
+	raceDir := t.TempDir()
+	const workers = 8
+	var wg sync.WaitGroup
+	pubs := make([][]byte, workers)
+	errs := make([]error, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			ks, kerr := loadOrCreateBrokerKeyFile(raceDir)
+			if kerr != nil {
+				errs[idx] = kerr
+				return
+			}
+			pubs[idx] = ks.PublicKey.Bytes()
+		}(i)
+	}
+	wg.Wait()
+	for i := 0; i < workers; i++ {
+		if errs[i] != nil {
+			t.Fatalf("worker %d failed cold-start broker key load: %v", i, errs[i])
+		}
+		if !bytes.Equal(pubs[i], pubs[0]) {
+			t.Fatalf("worker %d observed divergent ML-DSA-87 broker public key during N=8 cold start", i)
+		}
+	}
 }

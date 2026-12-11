@@ -74,7 +74,10 @@ func NewEgressGuardTransport(opts ...Option) *EgressGuardTransport {
 		BlockedRanges:   NewDefaultBlockedSubnets(),
 		EnforceTLSOnly:  false,
 		Timeout:         15 * time.Second,
-		TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12},
+		TLSClientConfig: &tls.Config{
+			MinVersion:       tls.VersionTLS13,
+			CurvePreferences: []tls.CurveID{tls.SecP384r1MLKEM1024, tls.MLKEM1024},
+		},
 	}
 
 	for _, opt := range opts {
@@ -161,7 +164,10 @@ func (t *EgressGuardTransport) RoundTrip(req *http.Request) (*http.Response, err
 	// Clone TLS config to preserve SNI hostname verification
 	tlsConfig := t.TLSClientConfig
 	if tlsConfig == nil {
-		tlsConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+		tlsConfig = &tls.Config{
+			MinVersion:       tls.VersionTLS13,
+			CurvePreferences: []tls.CurveID{tls.SecP384r1MLKEM1024, tls.MLKEM1024},
+		}
 	} else {
 		tlsConfig = tlsConfig.Clone()
 	}
