@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/mldsa"
+	"encoding/base64"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 	"github.com/bonjoski/conjoiner/pkg/mandate"
 	"github.com/bonjoski/conjoiner/pkg/mcp"
 	"github.com/bonjoski/conjoiner/pkg/token"
+	"github.com/bonjoski/conjoiner/pkg/ux"
 )
 
 func TestMandateCompile_Integration(t *testing.T) {
@@ -403,5 +405,186 @@ func TestLoadOrCreateBrokerKeyFile_FailClosedSymlinkPermsAndColdStartRace(t *tes
 		if !bytes.Equal(pubs[i], pubs[0]) {
 			t.Fatalf("worker %d observed divergent ML-DSA-87 broker public key during N=8 cold start", i)
 		}
+	}
+}
+
+func TestCLI_SubcommandHelpStdoutAndUnknownFlags(t *testing.T) {
+	helpCases := [][]string{
+		{"--help"},
+		{"token", "--help"},
+		{"token", "issue", "--help"},
+		{"token", "attenuate", "--help"},
+		{"token", "verify", "--help"},
+		{"token", "revoke", "--help"},
+		{"agentpass", "--help"},
+		{"agentpass", "issue", "--help"},
+		{"agentpass", "attenuate", "--help"},
+		{"agentpass", "verify", "--help"},
+		{"agentpass", "mint-token", "--help"},
+		{"dpop", "--help"},
+		{"dpop", "keygen", "--help"},
+		{"gate", "--help"},
+		{"gate", "exec", "--help"},
+		{"mandate", "--help"},
+		{"mandate", "compile", "--help"},
+		{"mcp", "--help"},
+		{"mcp", "shim", "--help"},
+		{"mcp", "audit", "--help"},
+		{"mcp-shim", "--help"},
+		{"policy", "--help"},
+		{"policy", "manifest", "--help"},
+		{"policy", "validate", "--help"},
+		{"status", "--help"},
+		{"explain", "--help"},
+		{"version", "--help"},
+	}
+	for _, args := range helpCases {
+		var stdout, stderr bytes.Buffer
+		code := runCLI(args, nil, &stdout, &stderr)
+		if code != ux.ExitOK {
+			t.Fatalf("args %v exit=%d, want 0 (stderr=%q)", args, code, stderr.String())
+		}
+		if stderr.Len() != 0 {
+			t.Fatalf("args %v wrote to stderr: %q", args, stderr.String())
+		}
+		if strings.TrimSpace(stdout.String()) == "" {
+			t.Fatalf("args %v produced empty stdout", args)
+		}
+	}
+
+	t.Run("root unknown command does not fabricate unregistered explain slug", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := runCLI([]string{"boguscmd"}, nil, &stdout, &stderr)
+		if code != ux.ExitUsageErr || stdout.Len() != 0 {
+			t.Fatalf("expected ExitUsageErr with empty stdout, got code=%d out=%q err=%q", code, stdout.String(), stderr.String())
+		}
+		if strings.Contains(stderr.String(), "conjoiner_unknown_command") {
+			t.Fatalf("unregistered explain slug leaked into stderr: %q", stderr.String())
+		}
+	})
+
+	t.Run("root unknown flag honors CONJOINER_OUTPUT=json", func(t *testing.T) {
+		t.Setenv("CONJOINER_OUTPUT", "json")
+		var stdout, stderr bytes.Buffer
+		code := runCLI([]string{"--bogus-flag"}, nil, &stdout, &stderr)
+		if code != ux.ExitUsageErr || stdout.Len() != 0 {
+			t.Fatalf("expected ExitUsageErr with empty stdout, got code=%d out=%q err=%q", code, stdout.String(), stderr.String())
+		}
+		var ffe ux.FixForwardError
+		if err := json.Unmarshal(stderr.Bytes(), &ffe); err != nil {
+			t.Fatalf("expected JSON FixForwardError, got err=%v body=%q", err, stderr.String())
+		}
+		if ffe.Code != "CONJOINER_UNKNOWN_FLAG" {
+			t.Fatalf("code = %q, want CONJOINER_UNKNOWN_FLAG", ffe.Code)
+		}
+	})
+
+	t.Run("last-wins --json=false overrides CONJOINER_OUTPUT=json", func(t *testing.T) {
+		t.Setenv("CONJOINER_OUTPUT", "json")
+		var stdout, stderr bytes.Buffer
+		code := runCLI([]string{"--bogus-flag", "--json=false"}, nil, &stdout, &stderr)
+		if code != ux.ExitUsageErr || strings.HasPrefix(strings.TrimSpace(stderr.String()), "{") {
+			t.Fatalf("expected plain text error with --json=false, got code=%d err=%q", code, stderr.String())
+		}
+	})
+
+	t.Run("version --json emits provenance", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		if code := runCLI([]string{"version", "--json"}, nil, &stdout, &stderr); code != ux.ExitOK {
+			t.Fatalf("version --json exit=%d err=%q", code, stderr.String())
+		}
+		var out map[string]string
+		if err := json.Unmarshal(stdout.Bytes(), &out); err != nil {
+			t.Fatalf("version json: %v", err)
+		}
+		for _, k := range []string{"tool", "version", "commit", "go_version", "os_arch"} {
+			if strings.TrimSpace(out[k]) == "" {
+				t.Fatalf("version --json missing %q: %v", k, out)
+			}
+		}
+	})
+}
+
+func TestCLI_CanonicalExit10PolicyDenialsAndAmbientTokenIntersection(t *testing.T) {
+	// Isolate broker key in a temp HOME so tests never touch user ~/.conjoiner.
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("CONJOINER_ROOT_KEY", "")
+	t.Setenv("CONJOINER_TOKEN", "")
+	t.Setenv("CONJOINER_SCOPES", "")
+
+	// 1. Issue a read-only token, then attempt superset scope escalation -> ExitPolicyDeny (10).
+	var stdout, stderr bytes.Buffer
+	if code := runCLI([]string{"token", "issue", "--scope", "fs:read:./src"}, nil, &stdout, &stderr); code != ux.ExitOK {
+		t.Fatalf("token issue exit=%d err=%q", code, stderr.String())
+	}
+	parentJSON := stdout.String()
+
+	stdout.Reset()
+	stderr.Reset()
+	code := runCLI([]string{"token", "attenuate", "--parent", parentJSON, "--requested-scope", "fs:write:./src", "--json"}, nil, &stdout, &stderr)
+	if code != ux.ExitPolicyDeny {
+		t.Fatalf("superset attenuation exit=%d, want %d (err=%q)", code, ux.ExitPolicyDeny, stderr.String())
+	}
+
+	// 2. Tampered token verify -> ExitPolicyDeny (10).
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"token", "verify", "--token", "not.a.valid.jwt"}, nil, &stdout, &stderr)
+	if code != ux.ExitPolicyDeny {
+		t.Fatalf("invalid token verify exit=%d, want %d (err=%q)", code, ux.ExitPolicyDeny, stderr.String())
+	}
+
+	// 3. Ambient CONJOINER_TOKEN + conflicting --scope MUST enforce fail-closed intersection
+	// (never allow --scope to bypass the token ceiling) and exit 10 on disjoint scopes.
+	tokJWT := extractTokenString(parentJSON, "access_token")
+	t.Setenv("CONJOINER_TOKEN", tokJWT)
+
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"mcp", "shim", "--scope", "fs:write:./src", "--", "/bin/echo", "hi"}, nil, &stdout, &stderr)
+	if code != ux.ExitPolicyDeny {
+		t.Fatalf("disjoint CONJOINER_TOKEN ∩ --scope exit=%d, want %d (out=%q err=%q)", code, ux.ExitPolicyDeny, stdout.String(), stderr.String())
+	}
+
+	// 4. Pinned CONJOINER_BROKER_PUBKEY MUST NOT be shadowed by $HOME/.conjoiner/broker.mldsa87.key:
+	// a) Forged token signed by $HOME key is rejected fail-closed with exit 10.
+	// b) Valid token signed by pinned supervisor broker key succeeds without creating $HOME/.conjoiner/broker.mldsa87.key.
+	supPriv, err := mldsa.GenerateKey(mldsa.MLDSA87())
+	if err != nil {
+		t.Fatal(err)
+	}
+	supPubB64 := base64.StdEncoding.EncodeToString(supPriv.PublicKey().Bytes())
+	supDPoP, err := token.GenerateDPoPKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, supTokJWT, err := token.MintWorkloadIdentity("sup-sess", supDPoP.PublicKey, []string{"tool:exec:ok"}, supPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cleanHome := t.TempDir()
+	t.Setenv("HOME", cleanHome)
+	t.Setenv("CONJOINER_BROKER_PUBKEY", supPubB64)
+	t.Setenv("CONJOINER_TOKEN", "")
+
+	// Forged token signed by previous $HOME key MUST fail under pinned CONJOINER_BROKER_PUBKEY.
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"mcp", "shim", "--token", tokJWT, "--", "/bin/echo", "hi"}, bytes.NewReader(nil), &stdout, &stderr)
+	if code != ux.ExitPolicyDeny {
+		t.Fatalf("forged token under pinned CONJOINER_BROKER_PUBKEY exit=%d, want %d (err=%q)", code, ux.ExitPolicyDeny, stderr.String())
+	}
+
+	// Valid supervisor token MUST verify using CONJOINER_BROKER_PUBKEY and NEVER create ~/.conjoiner/broker.mldsa87.key.
+	t.Setenv("CONJOINER_TOKEN", supTokJWT)
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"mcp", "shim", "--", "/bin/echo", "ok"}, bytes.NewReader(nil), &stdout, &stderr)
+	if code != ux.ExitOK {
+		t.Fatalf("pinned CONJOINER_BROKER_PUBKEY valid token exit=%d, want 0 (err=%q)", code, stderr.String())
+	}
+	if _, statErr := os.Lstat(filepath.Join(cleanHome, ".conjoiner", "broker.mldsa87.key")); !os.IsNotExist(statErr) {
+		t.Fatalf("CONJOINER_BROKER_PUBKEY verification must not create ~/.conjoiner/broker.mldsa87.key (statErr=%v)", statErr)
 	}
 }

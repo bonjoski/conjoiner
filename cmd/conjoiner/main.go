@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -191,133 +192,177 @@ func main() {
 
 	exeName := filepath.Base(os.Args[0])
 	if exeName == "mcp-conjoiner-proxy" {
-		handleMCPShimCommand(os.Args[1:])
-		return
+		os.Exit(runMCPShimCommand(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 	}
 
-	if len(os.Args) < 2 {
-		printUsage()
-		os.Exit(1)
+	os.Exit(runCLI(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
+}
+
+func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		printUsage(stdout)
+		return ux.ExitOK
 	}
 
-	switch os.Args[1] {
+	sub := args[0]
+	rest := args[1:]
+	switch sub {
 	case "token":
-		handleTokenCommand(os.Args[2:])
+		return runTokenCommand(rest, stdout, stderr)
 	case "agentpass", "pass":
-		handleAgentPassCommand(os.Args[2:])
+		return runAgentPassCommand(rest, stdout, stderr)
 	case "dpop":
-		handleDPoPCommand(os.Args[2:])
+		return runDPoPCommand(rest, stdout, stderr)
 	case "gate":
-		handleGateCommand(os.Args[2:])
+		return runGateCommand(rest, stdout, stderr)
 	case "run", "exec":
-		handleGateCommand(append([]string{"exec"}, os.Args[2:]...))
+		return runGateCommand(append([]string{"exec"}, rest...), stdout, stderr)
 	case "mandate":
-		handleMandateCommand(os.Args[2:])
+		return runMandateCommand(rest, stdout, stderr)
 	case "mcp":
-		handleMCPCommand(os.Args[2:])
+		return runMCPCommand(rest, stdin, stdout, stderr)
 	case "mcp-shim", "mcp-proxy":
-		handleMCPShimCommand(os.Args[2:])
+		return runMCPShimCommand(rest, stdin, stdout, stderr)
 	case "explain":
-		handleExplainCommand(os.Args[2:])
+		return runExplain(rest, stdout, stderr)
 	case "policy":
-		os.Exit(runPolicy(os.Args[2:]))
+		return runPolicyIO(rest, stdin, stdout, stderr)
 	case "status":
-		handleStatusCommand(os.Args[2:])
+		return runStatusIO(rest, stdout, stderr)
 	case "version", "--version", "-v":
-		fmt.Printf("conjoiner version %s (Go NIST Agentic IAM Broker)\n", version.Version)
-		os.Exit(0)
+		return runVersionCommand(rest, stdout, stderr)
 	case "help", "--help", "-h":
-		printUsage()
-		os.Exit(0)
+		printUsage(stdout)
+		return ux.ExitOK
 	default:
-		showWhy := false
-		for _, a := range os.Args[2:] {
-			if a == "--why" {
-				showWhy = true
+		asJSON := resolveJSONFlag(args, defaultJSONOutput())
+		showWhy := resolveBoolFlag(args, "why")
+		if strings.HasPrefix(sub, "-") {
+			ffe := &ux.FixForwardError{
+				Tool:           "conjoiner",
+				Code:           "CONJOINER_UNKNOWN_FLAG",
+				Summary:        fmt.Sprintf("Unknown flag %q", sub),
+				RemediationCmd: "conjoiner --help",
+				WhyOneLiner:    "Place subcommand flags after the command name (e.g. `conjoiner status --json`).",
+				ExitCode:       ux.ExitUsageErr,
 			}
+			_ = ffe.Render(stderr, asJSON, showWhy)
+			return ux.ExitUsageErr
 		}
 		ffe := &ux.FixForwardError{
 			Tool:           "conjoiner",
 			Code:           "CONJOINER_UNKNOWN_COMMAND",
-			Summary:        fmt.Sprintf("Unknown command %q", os.Args[1]),
+			Summary:        fmt.Sprintf("Unknown command %q", sub),
 			RemediationCmd: "conjoiner --help",
 			WhyOneLiner:    "Run `conjoiner explain dpop` or `conjoiner --help` to see available local commands.",
-			DeepWhy:        "Available commands: run, agentpass, token, dpop, gate, mandate, mcp, mcp-shim, explain, status, version, help.",
-			ExitCode:       1,
+			DeepWhy:        "Available commands: run, agentpass, token, dpop, gate, mandate, mcp, explain, policy, status, version, help.",
+			ExitCode:       ux.ExitUsageErr,
 		}
-		_ = ffe.Render(os.Stderr, false, showWhy)
-		os.Exit(1)
+		_ = ffe.Render(stderr, asJSON, showWhy)
+		return ux.ExitUsageErr
 	}
 }
 
-func printUsage() {
-	fmt.Println(`Conjoiner: Sovereign Agentic IAM Broker & Policy Gateway
+func runVersionCommand(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("version", flag.ContinueOnError)
+	asJSON := fs.Bool("json", defaultJSONOutput(), "Output version provenance as JSON")
+	showWhy := fs.Bool("why", false, "Show deep explanation on error")
+
+	if code, ok := parseConjoinerFlags(fs, args, stdout, stderr, "Usage: conjoiner version [--json]", "CONJOINER_VERSION_FLAGS", "conjoiner version --json"); !ok {
+		return code
+	}
+	if fs.NArg() > 0 {
+		return renderUsageErr(stderr, "CONJOINER_VERSION_ARGS", fmt.Sprintf("unexpected argument %q", fs.Arg(0)), "conjoiner version [--json]", *asJSON, *showWhy)
+	}
+	if *asJSON {
+		enc := json.NewEncoder(stdout)
+		enc.SetEscapeHTML(false)
+		_ = enc.Encode(map[string]string{
+			"tool":       "conjoiner",
+			"version":    version.Version,
+			"commit":     buildCommit(),
+			"go_version": runtime.Version(),
+			"os_arch":    runtime.GOOS + "/" + runtime.GOARCH,
+		})
+		return ux.ExitOK
+	}
+	_, _ = fmt.Fprintf(stdout, "conjoiner version %s (Go NIST Agentic IAM Broker)\n", version.Version)
+	return ux.ExitOK
+}
+
+func printUsage(w io.Writer) {
+	_, _ = fmt.Fprintf(w, `Conjoiner %s: Sovereign Agentic IAM Broker & Policy Gateway (FIPS 204 ML-DSA-87)
 
 Usage:
   conjoiner <command> [subcommand] [flags]
-  mcp-conjoiner-proxy [--require-hardware-presence] [--workflow-manifest <path>] [--audit-log <path>] [--scrub-secrets] -- <target-command> [args...]
 
-Commands:
-  run       Run a command deterministically through the policy gate (alias for gate exec)
-  agentpass Manage accountable, human-supervised AgentPass sessions & attenuated delegation
-              issue       --scope <scopes> [--supervisor <name>] [--ttl <duration>]
-              attenuate   --parent <jwt> --requested-scope <scopes> [--ttl <duration>]
-              verify      --pass <jwt>
-              mint-token  --pass <jwt> --action <tool:action>
-  token     Manage, issue, attenuate, verify, and revoke task tokens
-              issue     --scope <scopes> [--ttl <duration>] [--sub <agent-id>]
-              attenuate --parent <jwt> --requested-scope <scopes> [--ttl <duration>]
-              verify    --token <jwt>
-              revoke    --jti <id> [--reason <reason>] [--ttl <duration>]
-  dpop      Manage ephemeral DPoP keypairs and proofs
-              keygen    Generate an ephemeral ML-DSA-87 (FIPS 204) DPoP keypair
-  gate      Deterministic policy gateway execution
-              exec      --token <jwt> --dpop <proof> --tool <tool> --action <action> [--workflow-manifest <path>] [-- <args...>]
-  mandate   Compile natural language security mandates into capability scopes
-              compile   [--ai] [--ceiling <scopes>] [--json] <instruction>
-  mcp       MCP security tools: audit manifests for SSRF/poisoned upstreams
-              audit     --manifest <path> [--purge] [--dry-run] [--json]
-              shim      Transparent MCP transport shim & DPoP tool gateway
-  mcp-shim  Transparent MCP transport shim & DPoP tool gateway
-              --require-hardware-presence  Enforce zero-background-authority hardware presence gate
-              --workflow-manifest <path>   Path to workflow manifest JSON for scope attenuation
-              --audit-log <path>           Path to append-only forensic audit log file
-              --scrub-secrets              Enable outbound secret finding scrubbing on tool output (default: true)
-              --token <jwt>                Signed Conjoiner TaskToken JWT
-              --scope <scopes>             Comma-separated allowed scopes
-  explain   Explain Conjoiner security concepts in UB-CLI-v2 format (dpop, scope, blast-radius, kill-switch, mcp) [--why] [--json]
-  status    Show local Conjoiner broker and aiboundary readiness status [--why] [--json]
-  version   Display Conjoiner version`)
+Core Execution & Identity:
+  run        Run a command through the policy gate (alias for gate exec)
+  gate       Deterministic policy gateway execution (exec)
+  agentpass  Accountable, human-supervised AgentPass sessions (issue, attenuate, verify, mint-token, exec)
+  token      Manage ML-DSA-87 DPoP task tokens (issue, attenuate, verify, revoke)
+  dpop       Manage ephemeral FIPS 204 ML-DSA-87 DPoP keypairs (keygen)
+
+MCP & Mandate Security:
+  mcp        MCP transport shim & manifest auditing (shim, audit)
+  mandate    Compile natural language security mandates into capability scopes (compile)
+  policy     Inspect or validate PPMS/EPVP policy manifests (manifest, validate)
+
+Diagnostics & Help:
+  status     Show local Conjoiner broker and aiboundary readiness [--why] [--json]
+  explain    Explain security concepts (dpop, scope, blast-radius, kill-switch, mcp) [--why] [--json]
+  version    Display Conjoiner version and build provenance [--json]
+
+Exit Codes:
+  0  ok | 1  runtime error | 2  usage/flag error | 10  DPoP/scope/policy denial
+
+Run `+"`conjoiner <command> --help`"+` for subcommand usage and flags.
+`, version.Version)
 }
 
 // Token CLI subcommands
-func handleTokenCommand(args []string) {
+func runTokenCommand(args []string, stdout, stderr io.Writer) int {
+	const tokenUsage = `Usage: conjoiner token <issue|attenuate|verify|revoke> [flags]
+
+Subcommands:
+  issue      --scope <scopes> [--ttl 30s] [--sub agent-root]
+  attenuate  --parent <jwt|json> --requested-scope <scopes> [--parent-dpop <jwt>] [--ttl 30s]
+  verify     --token <jwt>
+  revoke     --jti <id> [--reason <reason>] [--ttl 24h]
+
+Run ` + "`conjoiner token <subcommand> --help`" + ` for detailed flags.`
+
 	if len(args) < 1 {
-		fmt.Println(`Usage: conjoiner token <issue|attenuate|verify|revoke> [flags]`)
-		os.Exit(1)
+		return renderUsageErr(stderr, "CONJOINER_TOKEN_SUBCOMMAND", "token subcommand is required (issue, attenuate, verify, revoke)", "conjoiner token --help", defaultJSONOutput(), false)
+	}
+	if isHelpArg(args[0]) {
+		_, _ = fmt.Fprintln(stdout, tokenUsage)
+		return ux.ExitOK
 	}
 
 	switch args[0] {
 	case "issue":
-		issueCmd := flag.NewFlagSet("token issue", flag.ExitOnError)
+		issueCmd := flag.NewFlagSet("token issue", flag.ContinueOnError)
 		scopeFlag := issueCmd.String("scope", "", "Comma-separated or space-separated scope capabilities")
 		ttlFlag := issueCmd.Duration("ttl", 30*time.Second, "Token TTL (default: 30s)")
 		subFlag := issueCmd.String("sub", "agent-root", "Subject / Agent ID")
+		asJSON := issueCmd.Bool("json", defaultJSONOutput(), "Emit structured JSON errors")
+		showWhy := issueCmd.Bool("why", false, "Show deep explanation on error")
 
-		if err := issueCmd.Parse(args[1:]); err != nil {
-			fmt.Fprintf(os.Stderr, "flag parse error: %v\n", err)
-			os.Exit(1)
+		if code, ok := parseConjoinerFlags(issueCmd, args[1:], stdout, stderr, "Usage: conjoiner token issue --scope <scopes> [--ttl 30s] [--sub agent-root]", "CONJOINER_TOKEN_ISSUE_FLAGS", "conjoiner token issue --scope fs:read:./src"); !ok {
+			return code
 		}
-
+		if issueCmd.NArg() > 0 {
+			return renderUsageErr(stderr, "CONJOINER_TOKEN_ISSUE_ARGS", fmt.Sprintf("unexpected argument %q", issueCmd.Arg(0)), "conjoiner token issue --scope <scopes>", *asJSON, *showWhy)
+		}
 		if *scopeFlag == "" {
-			fmt.Fprintln(os.Stderr, "Error: --scope is required")
-			os.Exit(1)
+			return renderUsageErr(stderr, "CONJOINER_TOKEN_MISSING_SCOPE", "--scope is required", "conjoiner token issue --scope fs:read:./src", *asJSON, *showWhy)
 		}
 
 		keys, err := getOrGenerateBrokerKeys()
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-			os.Exit(1)
+			_, _ = fmt.Fprintf(stderr, "Error: %v\n", err)
+			return ux.ExitGeneralErr
 		}
 
 		broker, err := token.NewTokenBroker(token.BrokerConfig{
@@ -326,14 +371,14 @@ func handleTokenCommand(args []string) {
 			DefaultTTL: *ttlFlag,
 		})
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-			os.Exit(1)
+			_, _ = fmt.Fprintf(stderr, "Error: %v\n", err)
+			return ux.ExitGeneralErr
 		}
 
 		dpopKey, err := token.GenerateDPoPKey()
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error generating DPoP key: %v\n", err)
-			os.Exit(1)
+			_, _ = fmt.Fprintf(stderr, "Error generating DPoP key: %v\n", err)
+			return ux.ExitGeneralErr
 		}
 
 		scopes := splitScopes(*scopeFlag)
@@ -345,8 +390,8 @@ func handleTokenCommand(args []string) {
 			DPoPThumbprint: dpopKey.Thumbprint(),
 		})
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error issuing token: %v\n", err)
-			os.Exit(1)
+			_, _ = fmt.Fprintf(stderr, "Error issuing token: %v\n", err)
+			return ux.ExitGeneralErr
 		}
 
 		output := map[string]any{
@@ -364,23 +409,26 @@ func handleTokenCommand(args []string) {
 		}
 
 		enc, _ := json.MarshalIndent(output, "", "  ")
-		fmt.Println(string(enc))
+		_, _ = fmt.Fprintln(stdout, string(enc))
+		return ux.ExitOK
 
 	case "attenuate":
-		attenuateCmd := flag.NewFlagSet("token attenuate", flag.ExitOnError)
+		attenuateCmd := flag.NewFlagSet("token attenuate", flag.ContinueOnError)
 		parentFlag := attenuateCmd.String("parent", "", "Parent token JWT or JSON object containing access_token")
 		parentDPoPFlag := attenuateCmd.String("parent-dpop", "", "Parent DPoP proof JWT (optional if --parent JSON includes dpop_key.priv)")
 		reqScopeFlag := attenuateCmd.String("requested-scope", "", "Requested attenuated scopes (must be subset)")
 		ttlFlag := attenuateCmd.Duration("ttl", 30*time.Second, "Child token TTL")
+		asJSON := attenuateCmd.Bool("json", defaultJSONOutput(), "Emit structured JSON errors")
+		showWhy := attenuateCmd.Bool("why", false, "Show deep explanation on error")
 
-		if err := attenuateCmd.Parse(args[1:]); err != nil {
-			fmt.Fprintf(os.Stderr, "flag parse error: %v\n", err)
-			os.Exit(1)
+		if code, ok := parseConjoinerFlags(attenuateCmd, args[1:], stdout, stderr, "Usage: conjoiner token attenuate --parent <jwt|json> --requested-scope <scopes> [--parent-dpop <jwt>] [--ttl 30s]", "CONJOINER_TOKEN_ATTENUATE_FLAGS", "conjoiner token attenuate --parent \"$TOKEN_JSON\" --requested-scope fs:read:./src"); !ok {
+			return code
 		}
-
+		if attenuateCmd.NArg() > 0 {
+			return renderUsageErr(stderr, "CONJOINER_TOKEN_ATTENUATE_ARGS", fmt.Sprintf("unexpected argument %q", attenuateCmd.Arg(0)), "conjoiner token attenuate --parent <jwt> --requested-scope <scopes>", *asJSON, *showWhy)
+		}
 		if *parentFlag == "" || *reqScopeFlag == "" {
-			fmt.Fprintln(os.Stderr, "Error: --parent and --requested-scope are required")
-			os.Exit(1)
+			return renderUsageErr(stderr, "CONJOINER_TOKEN_ATTENUATE_MISSING_ARGS", "--parent and --requested-scope are required", "conjoiner token attenuate --parent \"$TOKEN_JSON\" --requested-scope fs:read:./src", *asJSON, *showWhy)
 		}
 
 		exchangeURI := token.DefaultExchangeURI
@@ -414,8 +462,8 @@ func handleTokenCommand(args []string) {
 
 		keys, err := getOrGenerateBrokerKeys()
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-			os.Exit(1)
+			_, _ = fmt.Fprintf(stderr, "Error: %v\n", err)
+			return ux.ExitGeneralErr
 		}
 
 		broker, err := token.NewTokenBroker(token.BrokerConfig{
@@ -424,20 +472,20 @@ func handleTokenCommand(args []string) {
 			ExchangeURI: exchangeURI,
 		})
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-			os.Exit(1)
+			_, _ = fmt.Fprintf(stderr, "Error: %v\n", err)
+			return ux.ExitGeneralErr
 		}
 
 		childDPoP, err := token.GenerateDPoPKey()
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error generating child DPoP key: %v\n", err)
-			os.Exit(1)
+			_, _ = fmt.Fprintf(stderr, "Error generating child DPoP key: %v\n", err)
+			return ux.ExitGeneralErr
 		}
 
 		childProof, err := childDPoP.CreateProof("POST", exchangeURI, "")
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error generating DPoP proof: %v\n", err)
-			os.Exit(1)
+			_, _ = fmt.Fprintf(stderr, "Error generating DPoP proof: %v\n", err)
+			return ux.ExitGeneralErr
 		}
 
 		ctx := context.Background()
@@ -453,11 +501,9 @@ func handleTokenCommand(args []string) {
 		})
 		if err != nil {
 			if errors.Is(err, attenuation.ErrSupersetScopeDenied) {
-				fmt.Fprintf(os.Stderr, "Error: requested scope violates attenuation invariant (not a strict subset): %v\n", err)
-			} else {
-				fmt.Fprintf(os.Stderr, "Error: token exchange failed: %v\n", err)
+				return renderPolicyDeny(stderr, "CONJOINER_SCOPE_ESCALATION_DENIED", fmt.Sprintf("requested scope violates attenuation invariant (not a strict subset): %v", err), "conjoiner explain scope --why", "Child scopes must be a strict subset of parent scopes (ChildScope = ParentScope ∩ RequestedScope).", "scope", *asJSON, *showWhy)
 			}
-			os.Exit(1)
+			return renderPolicyDeny(stderr, "CONJOINER_TOKEN_EXCHANGE_DENIED", fmt.Sprintf("token exchange failed: %v", err), "conjoiner explain dpop --why", "Token exchange requires a valid, unexpired, DPoP-bound parent token.", "dpop", *asJSON, *showWhy)
 		}
 
 		out := map[string]any{
@@ -470,63 +516,74 @@ func handleTokenCommand(args []string) {
 			"depth":        childTok.Depth,
 		}
 		enc, _ := json.MarshalIndent(out, "", "  ")
-		fmt.Println(string(enc))
+		_, _ = fmt.Fprintln(stdout, string(enc))
+		return ux.ExitOK
 
 	case "verify":
-		verifyCmd := flag.NewFlagSet("token verify", flag.ExitOnError)
+		verifyCmd := flag.NewFlagSet("token verify", flag.ContinueOnError)
 		tokFlag := verifyCmd.String("token", "", "Token JWT string to verify")
-		if err := verifyCmd.Parse(args[1:]); err != nil {
-			os.Exit(1)
-		}
+		asJSON := verifyCmd.Bool("json", defaultJSONOutput(), "Emit structured JSON output/errors")
+		showWhy := verifyCmd.Bool("why", false, "Show deep explanation on error")
 
+		if code, ok := parseConjoinerFlags(verifyCmd, args[1:], stdout, stderr, "Usage: conjoiner token verify --token <jwt> [--json]", "CONJOINER_TOKEN_VERIFY_FLAGS", "conjoiner token verify --token <jwt>"); !ok {
+			return code
+		}
+		if verifyCmd.NArg() > 0 {
+			return renderUsageErr(stderr, "CONJOINER_TOKEN_VERIFY_ARGS", fmt.Sprintf("unexpected argument %q", verifyCmd.Arg(0)), "conjoiner token verify --token <jwt>", *asJSON, *showWhy)
+		}
 		if *tokFlag == "" {
-			fmt.Fprintln(os.Stderr, "Error: --token is required")
-			os.Exit(1)
+			return renderUsageErr(stderr, "CONJOINER_TOKEN_MISSING_TOKEN", "--token is required", "conjoiner token verify --token <jwt>", *asJSON, *showWhy)
 		}
 
 		keys, err := getOrGenerateBrokerKeys()
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-			os.Exit(1)
+			_, _ = fmt.Fprintf(stderr, "Error: %v\n", err)
+			return ux.ExitGeneralErr
 		}
 
-		tok, err := token.ParseAndVerifyToken(*tokFlag, keys.PublicKey, time.Now().UTC())
+		tok, err := token.ParseAndVerifyToken(extractTokenString(*tokFlag, "access_token"), keys.PublicKey, time.Now().UTC())
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Token Verification Failed: %v\n", err)
-			os.Exit(1)
+			return renderPolicyDeny(stderr, "CONJOINER_TOKEN_VERIFY_FAILED", fmt.Sprintf("Token verification failed: %v", err), "conjoiner token issue --scope <scopes>", "Tokens must carry a valid ML-DSA-87 broker signature and be unexpired and unrevoked.", "dpop", *asJSON, *showWhy)
 		}
 
 		enc, _ := json.MarshalIndent(tok, "", "  ")
-		fmt.Println("Token is VALID:")
-		fmt.Println(string(enc))
+		if *asJSON {
+			_, _ = fmt.Fprintln(stdout, string(enc))
+		} else {
+			_, _ = fmt.Fprintln(stdout, "Token is VALID:")
+			_, _ = fmt.Fprintln(stdout, string(enc))
+		}
+		return ux.ExitOK
 
 	case "revoke":
-		revokeCmd := flag.NewFlagSet("token revoke", flag.ExitOnError)
+		revokeCmd := flag.NewFlagSet("token revoke", flag.ContinueOnError)
 		jtiFlag := revokeCmd.String("jti", "", "JTI of the token to revoke")
 		reasonFlag := revokeCmd.String("reason", "manual CLI revocation", "Reason for token revocation")
 		ttlFlag := revokeCmd.Duration("ttl", 24*time.Hour, "Revocation retention window (default: 24h)")
+		asJSON := revokeCmd.Bool("json", defaultJSONOutput(), "Emit structured JSON errors")
+		showWhy := revokeCmd.Bool("why", false, "Show deep explanation on error")
 
-		if err := revokeCmd.Parse(args[1:]); err != nil {
-			os.Exit(1)
+		if code, ok := parseConjoinerFlags(revokeCmd, args[1:], stdout, stderr, "Usage: conjoiner token revoke --jti <id> [--reason <reason>] [--ttl 24h]", "CONJOINER_TOKEN_REVOKE_FLAGS", "conjoiner token revoke --jti <id>"); !ok {
+			return code
 		}
-
+		if revokeCmd.NArg() > 0 {
+			return renderUsageErr(stderr, "CONJOINER_TOKEN_REVOKE_ARGS", fmt.Sprintf("unexpected argument %q", revokeCmd.Arg(0)), "conjoiner token revoke --jti <id>", *asJSON, *showWhy)
+		}
 		if strings.TrimSpace(*jtiFlag) == "" {
-			fmt.Fprintln(os.Stderr, "Usage: conjoiner token revoke --jti <id> [--reason <reason>] [--ttl <duration>]")
-			fmt.Fprintln(os.Stderr, "Error: --jti is required")
-			os.Exit(1)
+			return renderUsageErr(stderr, "CONJOINER_TOKEN_MISSING_JTI", "--jti is required", "conjoiner token revoke --jti <id>", *asJSON, *showWhy)
 		}
 
 		jti := strings.TrimSpace(*jtiFlag)
 		expiresAt := time.Now().UTC().Add(*ttlFlag)
 
 		if err := token.DefaultRevocationStore.RevokeWithReason(jti, expiresAt, *reasonFlag); err != nil {
-			fmt.Fprintf(os.Stderr, "Error revoking token in memory: %v\n", err)
-			os.Exit(1)
+			_, _ = fmt.Fprintf(stderr, "Error revoking token in memory: %v\n", err)
+			return ux.ExitGeneralErr
 		}
 
 		if path := getRevocationsFilePath(); path != "" {
 			if err := token.PersistRevocationToFile(path, "jti:"+jti, expiresAt, *reasonFlag); err != nil {
-				fmt.Fprintf(os.Stderr, "Warning: failed persisting revocation to disk: %v\n", err)
+				_, _ = fmt.Fprintf(stderr, "Warning: failed persisting revocation to disk: %v\n", err)
 			}
 		}
 
@@ -537,26 +594,43 @@ func handleTokenCommand(args []string) {
 			"expires_at": expiresAt.Format(time.RFC3339),
 		}
 		enc, _ := json.MarshalIndent(output, "", "  ")
-		fmt.Println(string(enc))
+		_, _ = fmt.Fprintln(stdout, string(enc))
+		return ux.ExitOK
 
 	default:
-		fmt.Fprintf(os.Stderr, "Unknown token subcommand: %s\n", args[0])
-		os.Exit(1)
+		return renderUsageErr(stderr, "CONJOINER_TOKEN_UNKNOWN_SUBCOMMAND", fmt.Sprintf("unknown token subcommand %q", args[0]), "conjoiner token --help", resolveJSONFlag(args, defaultJSONOutput()), resolveBoolFlag(args, "why"))
 	}
 }
 
-func handleDPoPCommand(args []string) {
+func runDPoPCommand(args []string, stdout, stderr io.Writer) int {
+	const dpopUsage = `Usage: conjoiner dpop <keygen> [flags]
+
+Subcommands:
+  keygen  Generate an ephemeral FIPS 204 ML-DSA-87 DPoP keypair`
+
 	if len(args) < 1 {
-		fmt.Println("Usage: conjoiner dpop keygen")
-		os.Exit(1)
+		return renderUsageErr(stderr, "CONJOINER_DPOP_SUBCOMMAND", "dpop subcommand is required (keygen)", "conjoiner dpop --help", defaultJSONOutput(), false)
+	}
+	if isHelpArg(args[0]) {
+		_, _ = fmt.Fprintln(stdout, dpopUsage)
+		return ux.ExitOK
 	}
 
 	switch args[0] {
 	case "keygen":
+		fs := flag.NewFlagSet("dpop keygen", flag.ContinueOnError)
+		asJSON := fs.Bool("json", defaultJSONOutput(), "Emit structured JSON errors")
+		showWhy := fs.Bool("why", false, "Show deep explanation on error")
+		if code, ok := parseConjoinerFlags(fs, args[1:], stdout, stderr, "Usage: conjoiner dpop keygen", "CONJOINER_DPOP_FLAGS", "conjoiner dpop keygen"); !ok {
+			return code
+		}
+		if fs.NArg() > 0 {
+			return renderUsageErr(stderr, "CONJOINER_DPOP_ARGS", fmt.Sprintf("unexpected argument %q", fs.Arg(0)), "conjoiner dpop keygen", *asJSON, *showWhy)
+		}
 		key, err := token.GenerateDPoPKey()
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-			os.Exit(1)
+			_, _ = fmt.Fprintf(stderr, "Error: %v\n", err)
+			return ux.ExitGeneralErr
 		}
 		out := map[string]string{
 			"kty":        key.JWK().Kty,
@@ -565,22 +639,30 @@ func handleDPoPCommand(args []string) {
 			"thumbprint": key.Thumbprint(),
 		}
 		enc, _ := json.MarshalIndent(out, "", "  ")
-		fmt.Println(string(enc))
+		_, _ = fmt.Fprintln(stdout, string(enc))
+		return ux.ExitOK
 	default:
-		fmt.Fprintf(os.Stderr, "Unknown dpop subcommand: %s\n", args[0])
-		os.Exit(1)
+		return renderUsageErr(stderr, "CONJOINER_DPOP_UNKNOWN_SUBCOMMAND", fmt.Sprintf("unknown dpop subcommand %q", args[0]), "conjoiner dpop --help", resolveJSONFlag(args, defaultJSONOutput()), resolveBoolFlag(args, "why"))
 	}
 }
 
-func handleGateCommand(args []string) {
+func runGateCommand(args []string, stdout, stderr io.Writer) int {
+	const gateUsage = `Usage: conjoiner gate exec (--pass <agentpass> | --token <jwt> --dpop <proof>) --tool <tool> --action <action> [-- <args...>]
+
+Subcommands:
+  exec  Execute an allowlisted tool through the deterministic policy gateway`
+
 	if len(args) < 1 {
-		fmt.Println("Usage: conjoiner gate exec --token <jwt> --dpop <proof> --tool <tool> --action <action> [-- <args...>]")
-		os.Exit(1)
+		return renderUsageErr(stderr, "CONJOINER_GATE_SUBCOMMAND", "gate subcommand is required (exec)", "conjoiner gate --help", defaultJSONOutput(), false)
+	}
+	if isHelpArg(args[0]) {
+		_, _ = fmt.Fprintln(stdout, gateUsage)
+		return ux.ExitOK
 	}
 
 	switch args[0] {
 	case "exec":
-		execCmd := flag.NewFlagSet("gate exec", flag.ExitOnError)
+		execCmd := flag.NewFlagSet("gate exec", flag.ContinueOnError)
 		tokFlag := execCmd.String("token", "", "Task token JWT")
 		passFlag := execCmd.String("pass", "", "AgentPass JWT string or JSON (auto-mints 30s token & evaluates hardware gate)")
 		dpopFlag := execCmd.String("dpop", "", "DPoP proof JWT")
@@ -588,23 +670,23 @@ func handleGateCommand(args []string) {
 		actionFlag := execCmd.String("action", "", "Tool action (e.g. print, status)")
 		resFlag := execCmd.String("resource", "", "Target resource")
 		manifestFlag := execCmd.String("workflow-manifest", "", "Path to workflow manifest JSON for scope attenuation")
+		asJSON := execCmd.Bool("json", defaultJSONOutput(), "Emit structured JSON errors")
+		showWhy := execCmd.Bool("why", false, "Show deep explanation on error")
 
-		if err := execCmd.Parse(args[1:]); err != nil {
-			os.Exit(1)
+		if code, ok := parseConjoinerFlags(execCmd, args[1:], stdout, stderr, "Usage: conjoiner gate exec (--pass <agentpass> | --token <jwt> --dpop <proof>) --tool <tool> --action <action> [--workflow-manifest <path>] [-- <args...>]", "CONJOINER_GATE_EXEC_FLAGS", "conjoiner gate exec --help"); !ok {
+			return code
 		}
 
 		remainingArgs := execCmd.Args()
 
 		if *toolFlag == "" || *actionFlag == "" || (*tokFlag == "" && *passFlag == "") {
-			fmt.Fprintln(os.Stderr, "Usage: conjoiner gate exec (--pass <agentpass> | --token <jwt> --dpop <proof>) --tool <tool> --action <action> [-- <args...>]")
-			fmt.Fprintln(os.Stderr, "Error: --tool, --action, and either --pass or (--token and --dpop) are required")
-			os.Exit(1)
+			return renderUsageErr(stderr, "CONJOINER_GATE_MISSING_ARGS", "--tool, --action, and either --pass or (--token and --dpop) are required", "conjoiner gate exec --help", *asJSON, *showWhy)
 		}
 
 		keys, err := getOrGenerateBrokerKeys()
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-			os.Exit(1)
+			_, _ = fmt.Fprintf(stderr, "Error: %v\n", err)
+			return ux.ExitGeneralErr
 		}
 
 		now := time.Now()
@@ -613,8 +695,7 @@ func handleGateCommand(args []string) {
 			passJWT := extractTokenString(*passFlag, "agentpass_token")
 			pass, err := agentpass.Verify(passJWT, keys.PublicKey, now)
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "Error verifying AgentPass: %v\n", err)
-				os.Exit(1)
+				return renderPolicyDeny(stderr, "CONJOINER_AGENTPASS_INVALID", fmt.Sprintf("Error verifying AgentPass: %v", err), "conjoiner agentpass issue --scope <scopes>", "AgentPass signature or expiry check failed.", "dpop", *asJSON, *showWhy)
 			}
 
 			// Pre-flight scope check: fail fast
@@ -626,24 +707,21 @@ func handleGateCommand(args []string) {
 			permGeneric, _ := pass.Permits(fmt.Sprintf("tool:exec:%s", *toolFlag))
 			permActionOnly, _ := pass.Permits(*actionFlag)
 			if !permSpecific && !permGeneric && !permActionOnly {
-				fmt.Fprintf(os.Stderr, "Gateway Rejection: tool '%s' (action: '%s') is not permitted under AgentPass scope [%s]\n",
-					*toolFlag, *actionFlag, strings.Join(pass.Scope, ", "))
-				os.Exit(1)
+				return renderPolicyDeny(stderr, "CONJOINER_SCOPE_DENIED", fmt.Sprintf("Gateway Rejection: tool '%s' (action: '%s') is not permitted under AgentPass scope [%s]", *toolFlag, *actionFlag, strings.Join(pass.Scope, ", ")), "conjoiner explain scope --why", "Requested tool action is outside the AgentPass granted scopes.", "scope", *asJSON, *showWhy)
 			}
 
 			// Hardware presence / biometric step-up check
 			gate := agentpass.NewHardwareGate()
 			ctx := context.Background()
 			if err := gate.CheckAndAuthorize(ctx, pass, toolAction); err != nil {
-				fmt.Fprintf(os.Stderr, "Hardware gate authorization failed: %v\n", err)
-				os.Exit(1)
+				return renderPolicyDeny(stderr, "CONJOINER_HARDWARE_GATE_DENIED", fmt.Sprintf("Hardware gate authorization failed: %v", err), "conjoiner explain dpop --why", "Hardware presence authorization was denied or unavailable.", "dpop", *asJSON, *showWhy)
 			}
 
 			// Generate ephemeral DPoP keypair for this tool execution
 			dpopKey, err := token.GenerateDPoPKey()
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "Error generating tool DPoP key: %v\n", err)
-				os.Exit(1)
+				_, _ = fmt.Fprintf(stderr, "Error generating tool DPoP key: %v\n", err)
+				return ux.ExitGeneralErr
 			}
 
 			mintPass := *pass
@@ -660,14 +738,13 @@ func handleGateCommand(args []string) {
 
 			_, signedTok, err := agentpass.MintToolToken(&mintPass, actionToMint, keys.PrivateKey, now)
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "Error minting tool execution token: %v\n", err)
-				os.Exit(1)
+				return renderPolicyDeny(stderr, "CONJOINER_MINT_TOKEN_DENIED", fmt.Sprintf("Error minting tool execution token: %v", err), "conjoiner explain scope --why", "Tool execution token could not be minted under current pass constraints.", "scope", *asJSON, *showWhy)
 			}
 
 			proof, err := dpopKey.CreateProof("EXEC", fmt.Sprintf("tool://%s", *toolFlag), signedTok)
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "Error creating DPoP proof: %v\n", err)
-				os.Exit(1)
+				_, _ = fmt.Fprintf(stderr, "Error creating DPoP proof: %v\n", err)
+				return ux.ExitGeneralErr
 			}
 			dpopKey.Zeroize()
 
@@ -680,8 +757,8 @@ func handleGateCommand(args []string) {
 			var mErr error
 			workflowManifest, mErr = attenuation.LoadWorkflowManifest(*manifestFlag)
 			if mErr != nil {
-				fmt.Fprintf(os.Stderr, "Error loading workflow manifest: %v\n", mErr)
-				os.Exit(1)
+				_, _ = fmt.Fprintf(stderr, "Error loading workflow manifest: %v\n", mErr)
+				return ux.ExitGeneralErr
 			}
 		}
 
@@ -697,8 +774,8 @@ func handleGateCommand(args []string) {
 			WorkflowManifest: workflowManifest,
 		})
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error initializing gateway: %v\n", err)
-			os.Exit(1)
+			_, _ = fmt.Fprintf(stderr, "Error initializing gateway: %v\n", err)
+			return ux.ExitGeneralErr
 		}
 
 		ctx := context.Background()
@@ -712,16 +789,15 @@ func handleGateCommand(args []string) {
 			WorkflowManifest: workflowManifest,
 		})
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Gateway Rejection: %v\n", err)
-			os.Exit(1)
+			return renderPolicyDeny(stderr, "CONJOINER_GATEWAY_REJECTED", fmt.Sprintf("Gateway Rejection: %v", err), "conjoiner explain scope --why", "Execution blocked by deterministic DPoP, scope, revocation, or path confinement policy.", "scope", *asJSON, *showWhy)
 		}
 
 		enc, _ := json.MarshalIndent(resp, "", "  ")
-		fmt.Println(string(enc))
+		_, _ = fmt.Fprintln(stdout, string(enc))
+		return ux.ExitOK
 
 	default:
-		fmt.Fprintf(os.Stderr, "Unknown gate subcommand: %s\n", args[0])
-		os.Exit(1)
+		return renderUsageErr(stderr, "CONJOINER_GATE_UNKNOWN_SUBCOMMAND", fmt.Sprintf("unknown gate subcommand %q", args[0]), "conjoiner gate --help", resolveJSONFlag(args, defaultJSONOutput()), resolveBoolFlag(args, "why"))
 	}
 }
 
@@ -739,32 +815,42 @@ func splitScopes(raw string) []string {
 	return out
 }
 
-func handleMandateCommand(args []string) {
+func runMandateCommand(args []string, stdout, stderr io.Writer) int {
+	const mandateUsage = `Usage: conjoiner mandate compile [--ai] [--ceiling <scopes>] [--json] <natural-language-policy>
+
+Subcommands:
+  compile  Compile a natural language policy into deterministic capability scopes`
+
 	if len(args) < 1 {
-		fmt.Println("Usage: conjoiner mandate compile [--ai] <natural-language-policy>")
-		os.Exit(1)
+		return renderUsageErr(stderr, "CONJOINER_MANDATE_SUBCOMMAND", "mandate subcommand is required (compile)", "conjoiner mandate --help", defaultJSONOutput(), false)
+	}
+	if isHelpArg(args[0]) {
+		_, _ = fmt.Fprintln(stdout, mandateUsage)
+		return ux.ExitOK
 	}
 
 	switch args[0] {
 	case "compile":
-		handleMandateCompile(args[1:])
+		return runMandateCompile(args[1:], stdout, stderr)
 	default:
-		fmt.Fprintf(os.Stderr, "Unknown mandate subcommand: %s\n", args[0])
-		os.Exit(1)
+		return renderUsageErr(stderr, "CONJOINER_MANDATE_UNKNOWN_SUBCOMMAND", fmt.Sprintf("unknown mandate subcommand %q", args[0]), "conjoiner mandate --help", resolveJSONFlag(args, defaultJSONOutput()), resolveBoolFlag(args, "why"))
 	}
 }
 
-func handleMandateCompile(args []string) {
-	fs := flag.NewFlagSet("conjoiner mandate compile", flag.ExitOnError)
+func runMandateCompile(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("conjoiner mandate compile", flag.ContinueOnError)
 	aiFlag := fs.Bool("ai", false, "Use local sovereign AI inference to compile instructions into scopes")
 	ceilingFlag := fs.String("ceiling", "", "Comma-separated ceiling scopes bounding compiled output")
-	jsonFlag := fs.Bool("json", false, "Output compiled capability scopes as JSON")
-	_ = fs.Parse(args)
+	jsonFlag := fs.Bool("json", defaultJSONOutput(), "Output compiled capability scopes as JSON")
+	showWhy := fs.Bool("why", false, "Show deep explanation on error")
+
+	if code, ok := parseConjoinerFlags(fs, args, stdout, stderr, "Usage: conjoiner mandate compile [--ai] [--ceiling <scopes>] [--json] <instruction>", "CONJOINER_MANDATE_FLAGS", "conjoiner mandate compile \"read ./src\""); !ok {
+		return code
+	}
 
 	rest := fs.Args()
 	if len(rest) == 0 {
-		fmt.Fprintln(os.Stderr, "Error: missing natural language policy instruction")
-		os.Exit(1)
+		return renderUsageErr(stderr, "CONJOINER_MANDATE_MISSING_INSTRUCTION", "missing natural language policy instruction", "conjoiner mandate compile \"read ./src\"", *jsonFlag, *showWhy)
 	}
 	instruction := strings.Join(rest, " ")
 
@@ -775,37 +861,37 @@ func handleMandateCompile(args []string) {
 	if strings.TrimSpace(*ceilingFlag) != "" {
 		ceilingSet, cErr := attenuation.NewScopeSet(splitScopes(*ceilingFlag)...)
 		if cErr != nil {
-			fmt.Fprintf(os.Stderr, "conjoiner mandate invalid --ceiling: %v\n", cErr)
-			os.Exit(1)
+			return renderUsageErr(stderr, "CONJOINER_MANDATE_INVALID_CEILING", fmt.Sprintf("invalid --ceiling: %v", cErr), "conjoiner mandate compile --ceiling \"fs:read:./src\" <instruction>", *jsonFlag, *showWhy)
 		}
 		res, err = mandate.CompileWithCeiling(context.Background(), instruction, *aiFlag, ceilingSet)
 	} else {
 		res, err = mandate.Compile(context.Background(), instruction, *aiFlag)
 	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "conjoiner mandate compile failed: %v\n", err)
-		os.Exit(1)
+		_, _ = fmt.Fprintf(stderr, "conjoiner mandate compile failed: %v\n", err)
+		return ux.ExitGeneralErr
 	}
 
 	if *jsonFlag {
 		data, _ := json.MarshalIndent(res, "", "  ")
-		fmt.Println(string(data))
-		return
+		_, _ = fmt.Fprintln(stdout, string(data))
+		return ux.ExitOK
 	}
 
-	fmt.Printf("Compiled Capability Scopes (%d):\n", len(res.Scopes))
+	_, _ = fmt.Fprintf(stdout, "Compiled Capability Scopes (%d):\n", len(res.Scopes))
 	for _, s := range res.Scopes {
-		fmt.Printf("  - %s\n", s)
+		_, _ = fmt.Fprintf(stdout, "  - %s\n", s)
 	}
 	if res.Advisory != "" {
-		fmt.Println("\n[Local Redacted AI Advisory]")
-		fmt.Println(res.Advisory)
+		_, _ = fmt.Fprintln(stdout, "\n[Local Redacted AI Advisory]")
+		_, _ = fmt.Fprintln(stdout, res.Advisory)
 	}
+	return ux.ExitOK
 }
 
 // MCP Shim & Proxy CLI subcommands
-func handleMCPShimCommand(args []string) {
-	shimCmd := flag.NewFlagSet("mcp-shim", flag.ExitOnError)
+func runMCPShimCommand(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	shimCmd := flag.NewFlagSet("mcp shim", flag.ContinueOnError)
 	scopeFlag := shimCmd.String("scope", "", "Comma-separated allowed scopes (or set CONJOINER_SCOPES)")
 	tokenFlag := shimCmd.String("token", "", "Signed Conjoiner TaskToken JWT (or set CONJOINER_TOKEN)")
 	noRedactFlag := shimCmd.Bool("no-redact", false, "Disable outbound secret output redaction")
@@ -816,6 +902,8 @@ func handleMCPShimCommand(args []string) {
 	auditLogFlag := shimCmd.String("audit-log", "", "Path to append-only audit log file")
 	targetCmdFlag := shimCmd.String("target-command", "", "Target command to execute (alternative to -- <command>)")
 	_ = shimCmd.Bool("stdin", false, "Read JSON-RPC from standard input")
+	asJSON := shimCmd.Bool("json", defaultJSONOutput(), "Emit structured JSON errors")
+	showWhy := shimCmd.Bool("why", false, "Show deep explanation on error")
 
 	// Find "--" delimiter separating flags from target command
 	var targetArgs []string
@@ -830,9 +918,9 @@ func handleMCPShimCommand(args []string) {
 		}
 	}
 
-	if err := shimCmd.Parse(flagArgs); err != nil {
-		fmt.Fprintf(os.Stderr, "flag parse error: %v\n", err)
-		os.Exit(1)
+	const shimUsage = "Usage: conjoiner mcp shim [flags] -- <target-command> [args...]\n   or: mcp-conjoiner-proxy [flags] -- <target-command> [args...]"
+	if code, ok := parseConjoinerFlags(shimCmd, flagArgs, stdout, stderr, shimUsage, "CONJOINER_MCP_SHIM_FLAGS", "conjoiner mcp shim --help"); !ok {
+		return code
 	}
 
 	// If targetArgs was not separated by "--", check remaining positional args or --target-command
@@ -845,25 +933,20 @@ func handleMCPShimCommand(args []string) {
 	}
 
 	if len(targetArgs) == 0 {
-		fmt.Fprintln(os.Stderr, "Usage: conjoiner mcp-shim [flags] -- <target-command> [args...]")
-		fmt.Fprintln(os.Stderr, "   or: mcp-conjoiner-proxy [--require-hardware-presence] [--workflow-manifest <path>] [--audit-log <path>] [--scrub-secrets] -- <target-command> [args...]")
-		fmt.Fprintln(os.Stderr, "\nFlags:")
-		fmt.Fprintln(os.Stderr, "  --require-hardware-presence  Enforce zero-background-authority hardware presence gate")
-		fmt.Fprintln(os.Stderr, "  --workflow-manifest <path>   Path to workflow manifest JSON for scope attenuation")
-		fmt.Fprintln(os.Stderr, "  --audit-log <path>           Path to append-only forensic audit log file")
-		fmt.Fprintln(os.Stderr, "  --scrub-secrets              Enable outbound secret finding scrubbing on tool output (default: true)")
-		fmt.Fprintln(os.Stderr, "  --token <jwt>                Signed Conjoiner TaskToken JWT")
-		fmt.Fprintln(os.Stderr, "  --scope <scopes>             Comma-separated allowed scopes")
-		os.Exit(1)
+		return renderUsageErr(stderr, "CONJOINER_MCP_SHIM_MISSING_TARGET", "target command is required after '--' delimiter", "conjoiner mcp shim --scope tool:exec:read -- <target-command>", *asJSON, *showWhy)
 	}
 
 	var allowedScopes []string
-	if *scopeFlag != "" {
-		allowedScopes = strings.Split(*scopeFlag, ",")
+	if strings.TrimSpace(*scopeFlag) != "" {
+		allowedScopes = splitScopes(*scopeFlag)
 	}
 
+	tokStr := extractTokenString(*tokenFlag, "access_token")
 	var brokerPubKey *mldsa.PublicKey
-	if *tokenFlag != "" || os.Getenv("CONJOINER_TOKEN") != "" {
+	// Only fall back to local broker key storage when CONJOINER_BROKER_PUBKEY is NOT pinned,
+	// so least-privilege public-key-only verification is never shadowed by $HOME/.conjoiner/broker.mldsa87.key.
+	if (tokStr != "" || strings.TrimSpace(os.Getenv("CONJOINER_TOKEN")) != "") &&
+		strings.TrimSpace(os.Getenv("CONJOINER_BROKER_PUBKEY")) == "" {
 		if keys, kErr := getOrGenerateBrokerKeys(); kErr == nil {
 			brokerPubKey = keys.PublicKey
 		}
@@ -873,7 +956,7 @@ func handleMCPShimCommand(args []string) {
 		TargetCommand:           targetArgs[0],
 		TargetArgs:              targetArgs[1:],
 		AllowedScopes:           allowedScopes,
-		Token:                   *tokenFlag,
+		Token:                   tokStr,
 		BrokerPubKey:            brokerPubKey,
 		ScrubSecrets:            *scrubSecretsFlag && !*noRedactFlag,
 		RequireHardwarePresence: *requirePresenceFlag,
@@ -885,35 +968,55 @@ func handleMCPShimCommand(args []string) {
 
 	shim, err := mcp.NewTransportShim(cfg)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Failed to initialize MCP shim: %v\n", err)
-		os.Exit(1)
+		if errors.Is(err, mcp.ErrMissingAuthorization) || errors.Is(err, mcp.ErrInvalidShimToken) || errors.Is(err, attenuation.ErrManifestRequired) {
+			return renderPolicyDeny(stderr, "CONJOINER_MCP_SHIM_AUTH_DENIED", fmt.Sprintf("Failed to initialize MCP shim: %v", err), "conjoiner explain mcp --why", "MCP shim enforces fail-closed TokenScope ∩ FlagScope attenuation and requires valid authorization.", "mcp", *asJSON, *showWhy)
+		}
+		_, _ = fmt.Fprintf(stderr, "Failed to initialize MCP shim: %v\n", err)
+		return ux.ExitGeneralErr
 	}
 
 	ctx := context.Background()
-	if err := shim.Run(ctx, os.Stdin, os.Stdout, os.Stderr); err != nil && !errors.Is(err, context.Canceled) {
-		fmt.Fprintf(os.Stderr, "MCP shim runtime error: %v\n", err)
-		os.Exit(1)
+	if err := shim.Run(ctx, stdin, stdout, stderr); err != nil && !errors.Is(err, context.Canceled) {
+		_, _ = fmt.Fprintf(stderr, "MCP shim runtime error: %v\n", err)
+		return ux.ExitGeneralErr
 	}
+	return ux.ExitOK
 }
 
-func handleMCPCommand(args []string) {
+func runMCPCommand(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	const mcpUsage = `Usage: conjoiner mcp <shim|audit> [flags]
+
+Subcommands:
+  shim   Transparent MCP STDIO transport shim & DPoP tool gateway
+  audit  Audit MCP registry manifests for SSRF or poisoned upstreams
+
+Run ` + "`conjoiner mcp <subcommand> --help`" + ` for detailed flags.`
+
 	if len(args) < 1 {
-		fmt.Println(`Usage: conjoiner mcp <audit|shim> [flags]`)
-		os.Exit(1)
+		return renderUsageErr(stderr, "CONJOINER_MCP_SUBCOMMAND", "mcp subcommand is required (shim, audit)", "conjoiner mcp --help", defaultJSONOutput(), false)
+	}
+	if isHelpArg(args[0]) {
+		_, _ = fmt.Fprintln(stdout, mcpUsage)
+		return ux.ExitOK
 	}
 
 	switch args[0] {
 	case "audit":
-		auditCmd := flag.NewFlagSet("mcp audit", flag.ExitOnError)
+		auditCmd := flag.NewFlagSet("mcp audit", flag.ContinueOnError)
 		manifestPath := auditCmd.String("manifest", "", "Path to MCP registry manifest JSON file")
 		purge := auditCmd.Bool("purge", false, "Purge detected poisoned or SSRF upstream entries from the manifest")
 		dryRun := auditCmd.Bool("dry-run", false, "Simulate purge without writing changes")
-		outputJSON := auditCmd.Bool("json", false, "Emit audit results as JSON")
-		auditCmd.Parse(args[1:])
+		outputJSON := auditCmd.Bool("json", defaultJSONOutput(), "Emit audit results as JSON")
+		showWhy := auditCmd.Bool("why", false, "Show deep explanation on error")
 
+		if code, ok := parseConjoinerFlags(auditCmd, args[1:], stdout, stderr, "Usage: conjoiner mcp audit --manifest <path> [--purge] [--dry-run] [--json]", "CONJOINER_MCP_AUDIT_FLAGS", "conjoiner mcp audit --manifest ./mcp.json"); !ok {
+			return code
+		}
+		if auditCmd.NArg() > 0 {
+			return renderUsageErr(stderr, "CONJOINER_MCP_AUDIT_ARGS", fmt.Sprintf("unexpected argument %q", auditCmd.Arg(0)), "conjoiner mcp audit --manifest ./mcp.json", *outputJSON, *showWhy)
+		}
 		if *manifestPath == "" {
-			fmt.Fprintln(os.Stderr, "Error: --manifest <path> is required")
-			os.Exit(1)
+			return renderUsageErr(stderr, "CONJOINER_MCP_AUDIT_MISSING_MANIFEST", "--manifest <path> is required", "conjoiner mcp audit --manifest ./mcp.json", *outputJSON, *showWhy)
 		}
 
 		auditor := guard.NewRegistryAuditor(nil, nil)
@@ -921,56 +1024,59 @@ func handleMCPCommand(args []string) {
 
 		report, err := auditor.AuditManifest(ctx, *manifestPath)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Audit failed: %v\n", err)
-			os.Exit(1)
+			_, _ = fmt.Fprintf(stderr, "Audit failed: %v\n", err)
+			return ux.ExitGeneralErr
 		}
 
 		if *purge {
 			result, err := auditor.PurgePoisonedEntries(ctx, *manifestPath, *dryRun)
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "Purge failed: %v\n", err)
-				os.Exit(1)
+				_, _ = fmt.Fprintf(stderr, "Purge failed: %v\n", err)
+				return ux.ExitGeneralErr
 			}
 			if *outputJSON {
 				out, _ := json.MarshalIndent(result, "", "  ")
-				fmt.Println(string(out))
+				_, _ = fmt.Fprintln(stdout, string(out))
 			} else {
-				fmt.Printf("Purge complete for %s (dry-run: %v)\n", result.ManifestPath, result.DryRun)
-				fmt.Printf("Purged entries: %d\n", result.PurgedCount)
+				_, _ = fmt.Fprintf(stdout, "Purge complete for %s (dry-run: %v)\n", result.ManifestPath, result.DryRun)
+				_, _ = fmt.Fprintf(stdout, "Purged entries: %d\n", result.PurgedCount)
 				if result.BackupPath != "" {
-					fmt.Printf("Backup saved to: %s\n", result.BackupPath)
+					_, _ = fmt.Fprintf(stdout, "Backup saved to: %s\n", result.BackupPath)
 				}
 			}
-			return
+			return ux.ExitOK
 		}
 
 		if *outputJSON {
 			out, _ := json.MarshalIndent(report, "", "  ")
-			fmt.Println(string(out))
-		} else {
-			fmt.Printf("MCP Registry Manifest Audit: %s\n", report.ManifestPath)
-			fmt.Printf("Total Servers:    %d\n", report.TotalServers)
-			fmt.Printf("Valid Servers:    %d\n", report.ValidServers)
-			fmt.Printf("Poisoned Servers: %d\n", report.PoisonedServers)
+			_, _ = fmt.Fprintln(stdout, string(out))
 			if len(report.PoisonedEntries) > 0 {
-				fmt.Println("\nPoisoned / SSRF-Vulnerable Upstreams:")
-				for _, entry := range report.PoisonedEntries {
-					ipInfo := ""
-					if entry.IP != "" {
-						ipInfo = fmt.Sprintf(" [%s]", entry.IP)
-					}
-					fmt.Printf("  - %s: %s%s (%s)\n", entry.ServerKey, entry.URL, ipInfo, entry.Reason)
-				}
-				os.Exit(2)
-			} else {
-				fmt.Println("\nManifest is clean: zero SSRF or metadata upstreams detected.")
+				return ux.ExitPolicyDeny
 			}
+			return ux.ExitOK
 		}
+
+		_, _ = fmt.Fprintf(stdout, "MCP Registry Manifest Audit: %s\n", report.ManifestPath)
+		_, _ = fmt.Fprintf(stdout, "Total Servers:    %d\n", report.TotalServers)
+		_, _ = fmt.Fprintf(stdout, "Valid Servers:    %d\n", report.ValidServers)
+		_, _ = fmt.Fprintf(stdout, "Poisoned Servers: %d\n", report.PoisonedServers)
+		if len(report.PoisonedEntries) > 0 {
+			_, _ = fmt.Fprintln(stdout, "\nPoisoned / SSRF-Vulnerable Upstreams:")
+			for _, entry := range report.PoisonedEntries {
+				ipInfo := ""
+				if entry.IP != "" {
+					ipInfo = fmt.Sprintf(" [%s]", entry.IP)
+				}
+				_, _ = fmt.Fprintf(stdout, "  - %s: %s%s (%s)\n", entry.ServerKey, entry.URL, ipInfo, entry.Reason)
+			}
+			return ux.ExitPolicyDeny
+		}
+		_, _ = fmt.Fprintln(stdout, "\nManifest is clean: zero SSRF or metadata upstreams detected.")
+		return ux.ExitOK
 	case "shim":
-		handleMCPShimCommand(args[1:])
+		return runMCPShimCommand(args[1:], stdin, stdout, stderr)
 	default:
-		fmt.Fprintf(os.Stderr, "Unknown mcp subcommand: %s\n", args[0])
-		os.Exit(1)
+		return renderUsageErr(stderr, "CONJOINER_MCP_UNKNOWN_SUBCOMMAND", fmt.Sprintf("unknown mcp subcommand %q", args[0]), "conjoiner mcp --help", resolveJSONFlag(args, defaultJSONOutput()), resolveBoolFlag(args, "why"))
 	}
 }
 
@@ -990,28 +1096,35 @@ func extractTokenString(input, key string) string {
 	return trimmed
 }
 
-func handleAgentPassCommand(args []string) {
+func runAgentPassCommand(args []string, stdout, stderr io.Writer) int {
+	const apUsage = `Usage: conjoiner agentpass <issue|attenuate|verify|mint-token|exec> [flags]
+
+Subcommands:
+  issue       --scope <scopes> [--supervisor <name>] [--ttl 1h] [--json]
+  attenuate   --parent <jwt|json> --requested-scope <scopes> [--ttl 30m] [--json]
+  verify      --pass <jwt|json>
+  mint-token  --pass <jwt|json> --action <tool:action>
+  exec        Execute a tool under an AgentPass (alias for gate exec)
+
+Run ` + "`conjoiner agentpass <subcommand> --help`" + ` for detailed flags.`
+
 	if len(args) < 1 {
-		fmt.Println(`Usage: conjoiner agentpass <issue|attenuate|verify|mint-token|exec> [flags]`)
-		os.Exit(1)
+		return renderUsageErr(stderr, "CONJOINER_AGENTPASS_SUBCOMMAND", "agentpass subcommand is required (issue, attenuate, verify, mint-token, exec)", "conjoiner agentpass --help", defaultJSONOutput(), false)
+	}
+	if isHelpArg(args[0]) {
+		_, _ = fmt.Fprintln(stdout, apUsage)
+		return ux.ExitOK
 	}
 
 	if args[0] == "exec" {
-		handleGateCommand(append([]string{"exec"}, args[1:]...))
-		return
-	}
-
-	keys, err := getOrGenerateBrokerKeys()
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error acquiring broker keys: %v\n", err)
-		os.Exit(1)
+		return runGateCommand(append([]string{"exec"}, args[1:]...), stdout, stderr)
 	}
 
 	now := time.Now()
 
 	switch args[0] {
 	case "issue":
-		issueCmd := flag.NewFlagSet("agentpass issue", flag.ExitOnError)
+		issueCmd := flag.NewFlagSet("agentpass issue", flag.ContinueOnError)
 		supFlag := issueCmd.String("supervisor", "", "Accountable human supervisor (e.g. user@org.dev or $USER)")
 		agentFlag := issueCmd.String("agent", "", "Agent identifier (default: generated)")
 		scopeFlag := issueCmd.String("scope", "", "Granted scope capabilities (comma-separated)")
@@ -1020,9 +1133,15 @@ func handleAgentPassCommand(args []string) {
 		worktreeFlag := issueCmd.String("worktree", "", "Bound workspace worktree directory")
 		dpopFlag := issueCmd.String("dpop-thumbprint", "", "Bound RFC 7638 DPoP key thumbprint (generated if empty)")
 		hardwareFlag := issueCmd.Bool("require-hardware", false, "Require Locksmith hardware/biometric presence")
-		jsonFlag := issueCmd.Bool("json", false, "Output full JSON envelope including dpop_key")
+		jsonFlag := issueCmd.Bool("json", defaultJSONOutput(), "Output full JSON envelope including dpop_key")
+		showWhy := issueCmd.Bool("why", false, "Show deep explanation on error")
 
-		_ = issueCmd.Parse(args[1:])
+		if code, ok := parseConjoinerFlags(issueCmd, args[1:], stdout, stderr, "Usage: conjoiner agentpass issue --scope <scopes> [--supervisor <name>] [--ttl 1h] [--json]", "CONJOINER_AGENTPASS_ISSUE_FLAGS", "conjoiner agentpass issue --scope fs:read:./src"); !ok {
+			return code
+		}
+		if issueCmd.NArg() > 0 {
+			return renderUsageErr(stderr, "CONJOINER_AGENTPASS_ISSUE_ARGS", fmt.Sprintf("unexpected argument %q", issueCmd.Arg(0)), "conjoiner agentpass issue --scope <scopes>", *jsonFlag, *showWhy)
+		}
 
 		supervisor := *supFlag
 		if supervisor == "" {
@@ -1033,8 +1152,13 @@ func handleAgentPassCommand(args []string) {
 		}
 
 		if *scopeFlag == "" {
-			fmt.Fprintln(os.Stderr, "Error: --scope is required")
-			os.Exit(1)
+			return renderUsageErr(stderr, "CONJOINER_AGENTPASS_MISSING_SCOPE", "--scope is required", "conjoiner agentpass issue --scope fs:read:./src", *jsonFlag, *showWhy)
+		}
+
+		keys, err := getOrGenerateBrokerKeys()
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "Error acquiring broker keys: %v\n", err)
+			return ux.ExitGeneralErr
 		}
 
 		dpopThumb := *dpopFlag
@@ -1042,8 +1166,8 @@ func handleAgentPassCommand(args []string) {
 		if dpopThumb == "" {
 			dpopKey, err = token.GenerateDPoPKey()
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "Error generating DPoP key: %v\n", err)
-				os.Exit(1)
+				_, _ = fmt.Fprintf(stderr, "Error generating DPoP key: %v\n", err)
+				return ux.ExitGeneralErr
 			}
 			dpopThumb = dpopKey.Thumbprint()
 		}
@@ -1061,8 +1185,8 @@ func handleAgentPassCommand(args []string) {
 
 		pass, signed, err := agentpass.IssueRootPass(opts, keys.PrivateKey, now)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error issuing AgentPass: %v\n", err)
-			os.Exit(1)
+			_, _ = fmt.Fprintf(stderr, "Error issuing AgentPass: %v\n", err)
+			return ux.ExitGeneralErr
 		}
 
 		if *jsonFlag || dpopKey != nil {
@@ -1085,32 +1209,42 @@ func handleAgentPassCommand(args []string) {
 				}
 			}
 			enc, _ := json.MarshalIndent(output, "", "  ")
-			fmt.Println(string(enc))
+			_, _ = fmt.Fprintln(stdout, string(enc))
 		} else {
-			fmt.Println(signed)
+			_, _ = fmt.Fprintln(stdout, signed)
 		}
+		return ux.ExitOK
 
 	case "attenuate":
-		attenuateCmd := flag.NewFlagSet("agentpass attenuate", flag.ExitOnError)
+		attenuateCmd := flag.NewFlagSet("agentpass attenuate", flag.ContinueOnError)
 		parentFlag := attenuateCmd.String("parent", "", "Parent AgentPass JWT or JSON containing agentpass_token")
 		reqScopeFlag := attenuateCmd.String("requested-scope", "", "Attenuated subset scopes (comma-separated)")
 		childAgentFlag := attenuateCmd.String("child-agent", "", "Child subagent ID (default: generated)")
 		dpopFlag := attenuateCmd.String("dpop-thumbprint", "", "Child DPoP thumbprint")
 		ttlFlag := attenuateCmd.Duration("ttl", 30*time.Minute, "Child pass lifetime")
-		jsonFlag := attenuateCmd.Bool("json", false, "Output detailed JSON metadata")
+		jsonFlag := attenuateCmd.Bool("json", defaultJSONOutput(), "Output detailed JSON metadata")
+		showWhy := attenuateCmd.Bool("why", false, "Show deep explanation on error")
 
-		_ = attenuateCmd.Parse(args[1:])
-
+		if code, ok := parseConjoinerFlags(attenuateCmd, args[1:], stdout, stderr, "Usage: conjoiner agentpass attenuate --parent <jwt|json> --requested-scope <scopes> [--ttl 30m] [--json]", "CONJOINER_AGENTPASS_ATTENUATE_FLAGS", "conjoiner agentpass attenuate --parent <jwt> --requested-scope <scopes>"); !ok {
+			return code
+		}
+		if attenuateCmd.NArg() > 0 {
+			return renderUsageErr(stderr, "CONJOINER_AGENTPASS_ATTENUATE_ARGS", fmt.Sprintf("unexpected argument %q", attenuateCmd.Arg(0)), "conjoiner agentpass attenuate --parent <jwt> --requested-scope <scopes>", *jsonFlag, *showWhy)
+		}
 		if *parentFlag == "" || *reqScopeFlag == "" {
-			fmt.Fprintln(os.Stderr, "Error: --parent and --requested-scope are required")
-			os.Exit(1)
+			return renderUsageErr(stderr, "CONJOINER_AGENTPASS_ATTENUATE_MISSING_ARGS", "--parent and --requested-scope are required", "conjoiner agentpass attenuate --parent <jwt> --requested-scope <scopes>", *jsonFlag, *showWhy)
+		}
+
+		keys, err := getOrGenerateBrokerKeys()
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "Error acquiring broker keys: %v\n", err)
+			return ux.ExitGeneralErr
 		}
 
 		parentJWT := extractTokenString(*parentFlag, "agentpass_token")
 		parentPass, err := agentpass.Verify(parentJWT, keys.PublicKey, now)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error verifying parent AgentPass: %v\n", err)
-			os.Exit(1)
+			return renderPolicyDeny(stderr, "CONJOINER_AGENTPASS_INVALID", fmt.Sprintf("Error verifying parent AgentPass: %v", err), "conjoiner agentpass issue --scope <scopes>", "Parent AgentPass signature or expiry verification failed.", "dpop", *jsonFlag, *showWhy)
 		}
 
 		dpopThumb := *dpopFlag
@@ -1118,8 +1252,8 @@ func handleAgentPassCommand(args []string) {
 		if dpopThumb == "" {
 			dpopKey, err = token.GenerateDPoPKey()
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "Error generating child DPoP key: %v\n", err)
-				os.Exit(1)
+				_, _ = fmt.Fprintf(stderr, "Error generating child DPoP key: %v\n", err)
+				return ux.ExitGeneralErr
 			}
 			dpopThumb = dpopKey.Thumbprint()
 		}
@@ -1133,8 +1267,7 @@ func handleAgentPassCommand(args []string) {
 
 		childPass, childSigned, err := agentpass.AttenuatePass(parentPass, childOpts, keys.PrivateKey, now)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error attenuating AgentPass: %v\n", err)
-			os.Exit(1)
+			return renderPolicyDeny(stderr, "CONJOINER_AGENTPASS_ATTENUATE_DENIED", fmt.Sprintf("Error attenuating AgentPass: %v", err), "conjoiner explain scope --why", "Child scopes must be a strict subset of the parent AgentPass scopes.", "scope", *jsonFlag, *showWhy)
 		}
 
 		if *jsonFlag || dpopKey != nil {
@@ -1158,73 +1291,92 @@ func handleAgentPassCommand(args []string) {
 				}
 			}
 			enc, _ := json.MarshalIndent(output, "", "  ")
-			fmt.Println(string(enc))
+			_, _ = fmt.Fprintln(stdout, string(enc))
 		} else {
-			fmt.Println(childSigned)
+			_, _ = fmt.Fprintln(stdout, childSigned)
 		}
+		return ux.ExitOK
 
 	case "verify":
-		verifyCmd := flag.NewFlagSet("agentpass verify", flag.ExitOnError)
+		verifyCmd := flag.NewFlagSet("agentpass verify", flag.ContinueOnError)
 		passFlag := verifyCmd.String("pass", "", "AgentPass JWT string or JSON")
-		_ = verifyCmd.Parse(args[1:])
+		asJSON := verifyCmd.Bool("json", defaultJSONOutput(), "Emit structured JSON errors")
+		showWhy := verifyCmd.Bool("why", false, "Show deep explanation on error")
 
+		if code, ok := parseConjoinerFlags(verifyCmd, args[1:], stdout, stderr, "Usage: conjoiner agentpass verify --pass <jwt|json>", "CONJOINER_AGENTPASS_VERIFY_FLAGS", "conjoiner agentpass verify --pass <jwt>"); !ok {
+			return code
+		}
+		if verifyCmd.NArg() > 0 {
+			return renderUsageErr(stderr, "CONJOINER_AGENTPASS_VERIFY_ARGS", fmt.Sprintf("unexpected argument %q", verifyCmd.Arg(0)), "conjoiner agentpass verify --pass <jwt>", *asJSON, *showWhy)
+		}
 		if *passFlag == "" {
-			fmt.Fprintln(os.Stderr, "Error: --pass is required")
-			os.Exit(1)
+			return renderUsageErr(stderr, "CONJOINER_AGENTPASS_MISSING_PASS", "--pass is required", "conjoiner agentpass verify --pass <jwt>", *asJSON, *showWhy)
+		}
+
+		keys, err := getOrGenerateBrokerKeys()
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "Error acquiring broker keys: %v\n", err)
+			return ux.ExitGeneralErr
 		}
 
 		passJWT := extractTokenString(*passFlag, "agentpass_token")
 		pass, err := agentpass.Verify(passJWT, keys.PublicKey, now)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Verification failed: %v\n", err)
-			os.Exit(1)
+			return renderPolicyDeny(stderr, "CONJOINER_AGENTPASS_VERIFY_FAILED", fmt.Sprintf("Verification failed: %v", err), "conjoiner agentpass issue --scope <scopes>", "AgentPass failed cryptographic signature or expiration checks.", "dpop", *asJSON, *showWhy)
 		}
 
 		enc, _ := json.MarshalIndent(pass, "", "  ")
-		fmt.Println(string(enc))
+		_, _ = fmt.Fprintln(stdout, string(enc))
+		return ux.ExitOK
 
 	case "mint-token":
-		mintCmd := flag.NewFlagSet("agentpass mint-token", flag.ExitOnError)
+		mintCmd := flag.NewFlagSet("agentpass mint-token", flag.ContinueOnError)
 		passFlag := mintCmd.String("pass", "", "AgentPass JWT string or JSON")
 		actionFlag := mintCmd.String("action", "", "Tool action scope (e.g. 'git:commit', 'tool:exec:cat')")
-		_ = mintCmd.Parse(args[1:])
+		asJSON := mintCmd.Bool("json", defaultJSONOutput(), "Emit structured JSON errors")
+		showWhy := mintCmd.Bool("why", false, "Show deep explanation on error")
 
+		if code, ok := parseConjoinerFlags(mintCmd, args[1:], stdout, stderr, "Usage: conjoiner agentpass mint-token --pass <jwt|json> --action <tool:action>", "CONJOINER_AGENTPASS_MINT_FLAGS", "conjoiner agentpass mint-token --pass <jwt> --action <tool:action>"); !ok {
+			return code
+		}
+		if mintCmd.NArg() > 0 {
+			return renderUsageErr(stderr, "CONJOINER_AGENTPASS_MINT_ARGS", fmt.Sprintf("unexpected argument %q", mintCmd.Arg(0)), "conjoiner agentpass mint-token --pass <jwt> --action <tool:action>", *asJSON, *showWhy)
+		}
 		if *passFlag == "" || *actionFlag == "" {
-			fmt.Fprintln(os.Stderr, "Error: --pass and --action are required")
-			os.Exit(1)
+			return renderUsageErr(stderr, "CONJOINER_AGENTPASS_MINT_MISSING_ARGS", "--pass and --action are required", "conjoiner agentpass mint-token --pass <jwt> --action <tool:action>", *asJSON, *showWhy)
+		}
+
+		keys, err := getOrGenerateBrokerKeys()
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "Error acquiring broker keys: %v\n", err)
+			return ux.ExitGeneralErr
 		}
 
 		passJWT := extractTokenString(*passFlag, "agentpass_token")
 		pass, err := agentpass.Verify(passJWT, keys.PublicKey, now)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error verifying AgentPass: %v\n", err)
-			os.Exit(1)
+			return renderPolicyDeny(stderr, "CONJOINER_AGENTPASS_INVALID", fmt.Sprintf("Error verifying AgentPass: %v", err), "conjoiner agentpass issue --scope <scopes>", "AgentPass failed cryptographic verification.", "dpop", *asJSON, *showWhy)
 		}
 
 		// Pre-flight scope check: fail fast before prompting for hardware biometrics
 		permitted, err := pass.Permits(*actionFlag)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error evaluating tool action: %v\n", err)
-			os.Exit(1)
+			return renderPolicyDeny(stderr, "CONJOINER_SCOPE_EVAL_ERROR", fmt.Sprintf("Error evaluating tool action: %v", err), "conjoiner explain scope --why", "Action scope could not be validated against AgentPass.", "scope", *asJSON, *showWhy)
 		}
 		if !permitted {
-			fmt.Fprintf(os.Stderr, "Error: action '%s' is not permitted under AgentPass scope [%s]\n",
-				*actionFlag, strings.Join(pass.Scope, ", "))
-			os.Exit(1)
+			return renderPolicyDeny(stderr, "CONJOINER_SCOPE_DENIED", fmt.Sprintf("action '%s' is not permitted under AgentPass scope [%s]", *actionFlag, strings.Join(pass.Scope, ", ")), "conjoiner explain scope --why", "Requested action is outside the AgentPass granted scopes.", "scope", *asJSON, *showWhy)
 		}
 
 		// Hardware presence / biometric step-up check
 		gate := agentpass.NewHardwareGate()
 		ctx := context.Background()
 		if err := gate.CheckAndAuthorize(ctx, pass, *actionFlag); err != nil {
-			fmt.Fprintf(os.Stderr, "Hardware gate authorization failed: %v\n", err)
-			os.Exit(1)
+			return renderPolicyDeny(stderr, "CONJOINER_HARDWARE_GATE_DENIED", fmt.Sprintf("Hardware gate authorization failed: %v", err), "conjoiner explain dpop --why", "Hardware presence authorization was denied.", "dpop", *asJSON, *showWhy)
 		}
 
 		tok, signedTok, err := agentpass.MintToolToken(pass, *actionFlag, keys.PrivateKey, now)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error minting tool token: %v\n", err)
-			os.Exit(1)
+			return renderPolicyDeny(stderr, "CONJOINER_MINT_TOKEN_DENIED", fmt.Sprintf("Error minting tool token: %v", err), "conjoiner explain scope --why", "Failed minting attenuated tool token.", "scope", *asJSON, *showWhy)
 		}
 
 		output := map[string]any{
@@ -1236,10 +1388,10 @@ func handleAgentPassCommand(args []string) {
 			"cnf":        tok.CNF,
 		}
 		enc, _ := json.MarshalIndent(output, "", "  ")
-		fmt.Println(string(enc))
+		_, _ = fmt.Fprintln(stdout, string(enc))
+		return ux.ExitOK
 
 	default:
-		fmt.Fprintf(os.Stderr, "Unknown agentpass subcommand: %s\n", args[0])
-		os.Exit(1)
+		return renderUsageErr(stderr, "CONJOINER_AGENTPASS_UNKNOWN_SUBCOMMAND", fmt.Sprintf("unknown agentpass subcommand %q", args[0]), "conjoiner agentpass --help", resolveJSONFlag(args, defaultJSONOutput()), resolveBoolFlag(args, "why"))
 	}
 }

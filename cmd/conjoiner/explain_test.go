@@ -40,7 +40,7 @@ func TestExplainCommand_AllTopicsAndUnknownTopic(t *testing.T) {
 		t.Fatalf("expected default explain output to cover RFC 9449 DPoP, got:\n%s", defOut.String())
 	}
 
-	// Unknown topic returns exit 1 with calm Fix-Forward output.
+	// Unknown topic returns exit 2 with calm Fix-Forward output.
 	var unkOut, unkErr bytes.Buffer
 	if code := runExplain([]string{"unknown-topic"}, &unkOut, &unkErr); code == 0 {
 		t.Fatalf("expected non-zero exit code for unknown topic")

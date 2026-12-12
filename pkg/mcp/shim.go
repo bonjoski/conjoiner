@@ -217,8 +217,11 @@ func NewTransportShim(cfg Config) (*TransportShim, error) {
 		}
 	}
 
+	// Fail-closed: always load CONJOINER_TOKEN when cfg.Token is empty, even if explicit
+	// AllowedScopes/CONJOINER_SCOPES are also set, so explicit flags can only narrow
+	// (TokenScope ∩ FlagScope) and can never bypass an ambient TaskToken ceiling.
 	tokStr := strings.TrimSpace(cfg.Token)
-	if tokStr == "" && len(rawScopes) == 0 {
+	if tokStr == "" {
 		tokStr = strings.TrimSpace(os.Getenv("CONJOINER_TOKEN"))
 	}
 	cfg.Token = tokStr

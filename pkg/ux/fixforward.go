@@ -8,6 +8,14 @@ import (
 	"strings"
 )
 
+// Canonical UB-CLI-v2 / UB-MCP-v1 exit codes for Conjoiner.
+const (
+	ExitOK         = 0
+	ExitGeneralErr = 1
+	ExitUsageErr   = 2
+	ExitPolicyDeny = 10
+)
+
 // FixForwardError enforces the UB-CLI-v2 "Teach, Don't Scold" error invariant.
 // Every user-facing non-zero failure MUST supply Summary, RemediationCmd, and WhyOneLiner.
 type FixForwardError struct {
@@ -19,6 +27,7 @@ type FixForwardError struct {
 	DeepWhy        string   `json:"deep_why,omitempty"`
 	References     []string `json:"references,omitempty"` // CWE / OWASP / RFC / docs links
 	ExitCode       int      `json:"exit_code"`
+	ExplainTopic   string   `json:"-"` // Optional registered `explain` topic slug (never fabricated from Code)
 }
 
 func (e *FixForwardError) Error() string {
@@ -80,15 +89,17 @@ func (e *FixForwardError) Render(w io.Writer, asJSON bool, showWhy bool) error {
 	if why != "" || (!showWhy && deepWhy != "") {
 		whyLine := why
 		if !showWhy && deepWhy != "" {
-			codeArg := sanitizeSingleLine(strings.ToLower(e.Code))
-			hint := fmt.Sprintf("re-run with --why or `%s explain %s` for details", tool, codeArg)
-			if codeArg == "" {
-				hint = "re-run with --why for details"
+			topic := sanitizeSingleLine(strings.ToLower(strings.TrimSpace(e.ExplainTopic)))
+			hint := "re-run with --why for details"
+			if topic != "" {
+				hint = fmt.Sprintf("re-run with --why or `%s explain %s` for details", tool, topic)
 			}
 			if whyLine != "" {
 				whyLine = fmt.Sprintf("%s (%s)", whyLine, hint)
+			} else if topic != "" {
+				whyLine = fmt.Sprintf("Run `%s explain %s` (or re-run with --why) for details.", tool, topic)
 			} else {
-				whyLine = fmt.Sprintf("Run `%s explain %s` (or re-run with --why) for details.", tool, codeArg)
+				whyLine = "Re-run with --why for details."
 			}
 		}
 		if _, err := fmt.Fprintf(w, "  Why:  %s\n", whyLine); err != nil {

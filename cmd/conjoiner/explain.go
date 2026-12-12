@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/bonjoski/conjoiner/pkg/ux"
@@ -19,21 +20,26 @@ func handleExplainCommand(args []string) {
 }
 
 func runExplain(args []string, stdout, stderr io.Writer) int {
-	asJSON := false
+	asJSON := resolveJSONFlag(args, defaultJSONOutput())
 	topic := "dpop"
+	topicSet := false
 	for _, a := range args {
-		switch a {
-		case "--json":
-			asJSON = true
-		case "--why":
+		switch {
+		case a == "--json" || a == "-json" || strings.HasPrefix(a, "--json=") || strings.HasPrefix(a, "-json="):
+			// handled via resolveJSONFlag (last-wins)
+		case a == "--why" || a == "-why" || strings.HasPrefix(a, "--why=") || strings.HasPrefix(a, "-why="):
 			// explain always renders full --why progressive disclosure
-		case "-h", "--help", "help":
+		case isHelpArg(a):
 			_, _ = fmt.Fprintln(stdout, "Usage: conjoiner explain [dpop|scope|blast-radius|kill-switch|mcp] [--why] [--json]")
-			return 0
+			return ux.ExitOK
+		case strings.HasPrefix(a, "-"):
+			return renderUsageErr(stderr, "CONJOINER_EXPLAIN_FLAGS", fmt.Sprintf("unknown flag %q", a), "conjoiner explain --help", asJSON, false)
 		default:
-			if !strings.HasPrefix(a, "-") {
-				topic = strings.ToLower(strings.TrimSpace(a))
+			if topicSet {
+				return renderUsageErr(stderr, "CONJOINER_EXPLAIN_ARGS", fmt.Sprintf("unexpected extra argument %q", a), "conjoiner explain [dpop|scope|blast-radius|kill-switch|mcp]", asJSON, false)
 			}
+			topic = strings.ToLower(strings.TrimSpace(a))
+			topicSet = true
 		}
 	}
 
@@ -84,7 +90,7 @@ func runExplain(args []string, stdout, stderr io.Writer) int {
 			Summary:        "Deterministic MCP transport shim, manifest auditing, and in-app tool call wrapper",
 			RemediationCmd: "conjoiner mcp audit --manifest ./mcp.json",
 			WhyOneLiner:    "Separates probabilistic LLM tool selection from deterministic scope checks, secret scrubbing, and repo confinement.",
-			DeepWhy:        "Conjoiner protects MCP servers at two complementary layers: (1) local STDIO transport shim (`conjoiner mcp-shim`) enforcing DPoP tokens, hardware presence, and outbound secret scrubbing, and (2) in-process `aiboundary.WrapMCPToolCall` validating strict JSON schemas and BlastRadiusPolicy bounds inside your own Go MCP server.",
+			DeepWhy:        "Conjoiner protects MCP servers at two complementary layers: (1) local STDIO transport shim (`conjoiner mcp shim`) enforcing DPoP tokens, hardware presence, and outbound secret scrubbing, and (2) in-process `aiboundary.WrapMCPToolCall` validating strict JSON schemas and BlastRadiusPolicy bounds inside your own Go MCP server.",
 			References:     []string{"OWASP-LLM06", "CWE-22", "docs/use-cases/02-in-app-ai-blast-radius-middleware.md"},
 			ExitCode:       0,
 		},
@@ -99,10 +105,10 @@ func runExplain(args []string, stdout, stderr io.Writer) int {
 			RemediationCmd: "conjoiner explain dpop",
 			WhyOneLiner:    "Available topics: dpop, scope, blast-radius, kill-switch, mcp.",
 			DeepWhy:        "Run `conjoiner explain <topic>` with one of: dpop, scope, blast-radius, kill-switch, mcp.",
-			ExitCode:       1,
+			ExitCode:       ux.ExitUsageErr,
 		}
 		_ = ffe.Render(stderr, asJSON, true)
-		return 1
+		return ux.ExitUsageErr
 	}
 
 	if err := entry.Render(stdout, asJSON, true); err != nil {
@@ -112,24 +118,42 @@ func runExplain(args []string, stdout, stderr io.Writer) int {
 }
 
 func handleStatusCommand(args []string) {
-	code := runStatus(args, os.Stdout)
+	code := runStatusIO(args, os.Stdout, os.Stderr)
 	if code != 0 {
 		os.Exit(code)
 	}
 }
 
 func runStatus(args []string, stdout io.Writer) int {
-	asJSON := false
-	showWhy := false
+	return runStatusIO(args, stdout, io.Discard)
+}
+
+func runStatusIO(args []string, stdout, stderr io.Writer) int {
+	asJSON := resolveJSONFlag(args, defaultJSONOutput())
+	showWhy := resolveBoolFlag(args, "why")
 	for _, a := range args {
-		switch a {
-		case "--json":
-			asJSON = true
-		case "--why":
-			showWhy = true
-		case "-h", "--help", "help":
+		switch {
+		case a == "--json" || a == "-json":
+			// handled via resolveJSONFlag
+		case strings.HasPrefix(a, "--json=") || strings.HasPrefix(a, "-json="):
+			v := a[strings.IndexByte(a, '=')+1:]
+			if _, err := strconv.ParseBool(v); err != nil {
+				return renderUsageErr(stderr, "CONJOINER_STATUS_FLAGS", fmt.Sprintf("invalid boolean value %q for --json", v), "conjoiner status [--why] [--json]", asJSON, showWhy)
+			}
+		case a == "--why" || a == "-why":
+			// handled via resolveBoolFlag
+		case strings.HasPrefix(a, "--why=") || strings.HasPrefix(a, "-why="):
+			v := a[strings.IndexByte(a, '=')+1:]
+			if _, err := strconv.ParseBool(v); err != nil {
+				return renderUsageErr(stderr, "CONJOINER_STATUS_FLAGS", fmt.Sprintf("invalid boolean value %q for --why", v), "conjoiner status [--why] [--json]", asJSON, showWhy)
+			}
+		case isHelpArg(a):
 			_, _ = fmt.Fprintln(stdout, "Usage: conjoiner status [--why] [--json]")
-			return 0
+			return ux.ExitOK
+		case strings.HasPrefix(a, "-"):
+			return renderUsageErr(stderr, "CONJOINER_STATUS_FLAGS", fmt.Sprintf("unknown flag %q", a), "conjoiner status [--why] [--json]", asJSON, showWhy)
+		default:
+			return renderUsageErr(stderr, "CONJOINER_STATUS_ARGS", fmt.Sprintf("unexpected argument %q", a), "conjoiner status [--why] [--json]", asJSON, showWhy)
 		}
 	}
 

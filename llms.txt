@@ -1,25 +1,27 @@
-# Conjoiner
+# Conjoiner (`v0.5.1`)
 
-> NIST SP 800-207A agentic IAM broker and deterministic tool gateway enforcing RFC 9449 DPoP proofs and monotonic scope attenuation.
+> NIST SP 800-207A agentic IAM broker and deterministic tool gateway enforcing FIPS 204 ML-DSA-87 RFC 9449 DPoP proofs, SHA-512 digests, and monotonic scope attenuation.
 
 ## Core Capabilities
 - NIST SP 800-207A NHI Broker: Enforces the 10 Design Tenets for Agentic Non-Human Identity.
 - RFC 8693 Token Exchange: Exchanges delegating parent agent identity for task-scoped child credentials.
-- RFC 9449 Ed25519 DPoP Binding: Binds ephemeral JWTs to agent-generated keypairs (`token.cnf.jkt`).
+- RFC 9449 FIPS 204 ML-DSA-87 DPoP Binding: Binds ephemeral JWTs to agent-generated ML-DSA-87 keypairs (`token.cnf.jkt` SHA-512 thumbprint).
 - Ultra-Short Ephemeral TTL: 30-second default lifetime with 60-second policy ceiling.
-- Monotonic Scope Attenuation: Mathematically guarantees $ChildScope = ParentScope \cap RequestedScope$.
-- Deterministic Policy Gateway: Executes protected tools directly to isolate credentials from probabilistic LLMs.
+- Monotonic Scope Attenuation: Mathematically guarantees `ChildScope = ParentScope ∩ RequestedScope`.
+- Deterministic Policy Gateway: Executes allowlisted tools directly to isolate credentials from probabilistic LLMs.
 
-## CLI Usage
-- `conjoiner issue --subject <name> --scope <scopes>`: Issues initial root agent token.
-- `conjoiner attenuate --parent-token <jwt> --requested-scope <scopes>`: Mints attenuated sub-agent token.
-- `conjoiner verify --token <jwt> --dpop-proof <proof>`: Cryptographically verifies DPoP binding.
+## CLI Usage (`v0.5.1`)
+- `conjoiner token <issue|attenuate|verify|revoke>` (e.g. `conjoiner token issue --scope fs:read:./src`, `conjoiner token attenuate --parent "$TOKEN_JSON" --requested-scope fs:read:./src`).
+- `conjoiner agentpass <issue|attenuate|verify|mint-token|exec>`: Human-supervised AgentPass delegation and hardware-gated tool token minting.
+- `conjoiner dpop keygen`: Generate an ephemeral FIPS 204 ML-DSA-87 DPoP keypair.
+- `conjoiner gate exec` (alias `conjoiner run`): Execute allowlisted tools through the deterministic policy gateway.
+- `conjoiner mcp shim [flags] -- <target-command>` / `conjoiner mcp audit --manifest <path>`: Transparent STDIO MCP shim (`TokenScope ∩ FlagScope`) and manifest SSRF auditor.
+- `conjoiner mandate compile [--ai] [--ceiling <scopes>] <instruction>`: Compile natural language policies into capability scopes.
+- `conjoiner status [--why] [--json]` / `conjoiner explain [dpop|scope|blast-radius|kill-switch|mcp]` / `conjoiner version [--json]`.
+- Exit Codes: `0` ok | `1` runtime error | `2` usage/flag error | `10` DPoP/scope/policy denial (`UB-MCP-v1`).
+- Environment: `CONJOINER_OUTPUT=json`, `CONJOINER_BROKER_PUBKEY`, `CONJOINER_TOKEN`, `CONJOINER_SCOPES`.
 
-## Key Sockets & Paths
-- Control Socket: `~/.conjoiner/conjoiner.sock`
-- Documentation: README.md & AGENTS.md
-
-
-## Paved-Road Integration (`2026-11-22`: In-App AI Blast-Radius & `UB-MCP-v1` SIR Lineage)
-- In-app AI blast-radius middleware (`pkg/aiboundary`): `BlastRadiusPolicy` (1-flip atomic `ReadOnlyKillSwitch`, per-request tool ceilings, deterministic RBAC scope & mutation bounds) + `conjoiner explain [topic] [--json]`
+## Key Paths & Integration
+- Broker Key: `~/.conjoiner/broker.mldsa87.key` (`0600`) | Revocations: `~/.conjoiner/revocations.json`
+- In-app AI blast-radius middleware (`pkg/aiboundary`): `BlastRadiusPolicy` (1-flip atomic `ReadOnlyKillSwitch`, per-request tool ceilings, deterministic RBAC scope & mutation bounds).
 - MCP shim (`pkg/mcp/shim.go`): Propagates `FABRIAL_SESSION_ID` + `CONJOINER_SIR_ID` (`SignedIntentReceipt.ReceiptID`) into downstream tools for `BLPR-v1` `parent_receipts` lineage, and returns `UB-MCP-v1` `structuredContent` (`exit_code: 10`) on DPoP/scope/path/taint denials.
