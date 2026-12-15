@@ -51,12 +51,18 @@ Deterministic Policy Gateway
 ```
 .
 ├── cmd/
-│   └── conjoiner/          # CLI entrypoint (token issue/attenuate/verify, gate exec)
+│   └── conjoiner/          # CLI (token, agentpass, dpop, gate/run, mcp, mandate, ledger, doctor, policy, status, explain, completion, version)
 ├── pkg/
 │   ├── aiboundary/         # In-app AI blast-radius policy, HTTP/MCP adapters, 1-flip kill-switch & strict JSON guard
-│   ├── attenuation/        # Scope parsing, subset validation, delegation envelopes
-│   ├── gateway/            # Deterministic policy gateway & tool executors
-│   ├── token/              # RFC 8693 Token Exchange, RFC 9449 DPoP & replay cache
+│   ├── agentpass/          # Human-supervised AgentPass delegation, biometric/hardware gate & tool token minting
+│   ├── attenuation/        # Scope parsing, monotonic subset validation, delegation & workflow envelopes
+│   ├── containment/        # Repo-confined inode pinning path validator
+│   ├── epvp/               # PPMS v1 & EPVP v1 policy manifest validation
+│   ├── gateway/            # Deterministic policy gateway & SafeLocalExecutor
+│   ├── ledger/             # Hash-chained (SHA-512) & ML-DSA-87 signed WAL intent receipts
+│   ├── mandate/            # Deterministic & ceiling-bounded AI mandate compiler
+│   ├── mcp/                # Transparent STDIO MCP shim (`conjoiner mcp shim`) & SSRF registry auditor
+│   ├── token/              # RFC 8693 Token Exchange, RFC 9449 ML-DSA-87 DPoP, replay & scoped revocation
 │   └── ux/                 # UB-CLI-v2 Fix-Forward error renderer & ANSI/shell sanitizer
 ├── go.mod
 └── README.md
@@ -64,28 +70,45 @@ Deterministic Policy Gateway
 
 ---
 
-## CLI Usage
+## 60-Second Quickstart & CLI Usage (`v0.5.2`)
 
-### 1. Issue Ephemeral Root Token (30s TTL)
+### 0. Pre-Flight Readiness Check
+Verify/repair runtime dir (`CONJOINER_RUNTIME_DIR` or `~/.conjoiner`, mode `0700`), `ML-DSA-87` broker key (`0600`), revocations, and session isolation:
 ```bash
-TOKEN_JSON=$(conjoiner token issue --scope "fs:read:/tmp/workspace,tool:exec:git:status" --ttl 30s)
+conjoiner doctor --fix
+```
+
+### 1. Issue Ephemeral Root Token (30s TTL, ML-DSA-87 + SHA-512)
+```bash
+TOKEN_JSON=$(conjoiner token issue --scope "fs:read:./src,tool:exec:git:status" --ttl 30s)
 ```
 
 ### 2. Attenuate Scope for Sub-Agent (Valid Subset)
 ```bash
-conjoiner token attenuate --parent "$TOKEN_JSON" --requested-scope "fs:read:/tmp/workspace/src"
+echo "$TOKEN_JSON" | conjoiner token attenuate --parent - --requested-scope "fs:read:./src"
 ```
 
-### 3. Privilege Escalation Attempt (Superset Denied)
+### 3. Privilege Escalation Attempt (Superset Denied, Exit `10`)
 ```bash
 conjoiner token attenuate --parent "$TOKEN_JSON" --requested-scope "fs:write:/etc"
-# Exits with Code 1:
-# Error: requested scope violates attenuation invariant (not a strict subset): superset permission expansion denied
+# Exits with Code 10 (policy/attenuation denial):
+# CONJOINER_SCOPE_ESCALATION_DENIED: requested scope violates attenuation invariant (not a strict subset)
 ```
 
-### 4. Sovereign AgentPass (Accountable Human-Supervised Agent Sessions)
+### 4. Bounded AI Mandate Compilation (`--ceiling` Default Fail-Closed)
+```bash
+conjoiner mandate compile --ai --ceiling "fs:read:./src" "read source files in ./src"
+```
 
-Conjoiner provides an open-standard, zero-standing-privilege counterweight to proprietary commercial platforms (e.g. HYPR AgentPass), delivering local developer workstation governance without cloud lock-in or mobile push latency:
+### 5. Canonical MCP Transport Shim (`conjoiner mcp shim`)
+Enforce fail-closed `TokenScope ∩ FlagScope` intersection (`CONJOINER_TOKEN` ∩ `--scope`), secret scrubbing, and `UB-MCP-v1` errors (`exit 10`):
+```bash
+conjoiner mcp shim --scope "tool:exec:git" --token "$TOKEN_JSON" -- npx -y @modelcontextprotocol/server-filesystem ./src
+```
+
+### 6. Sovereign AgentPass (Accountable Human-Supervised Agent Sessions)
+
+Conjoiner provides an open-standard, zero-standing-privilege counterweight to proprietary commercial platforms, delivering local developer workstation governance without cloud lock-in or mobile push latency:
 
 ```bash
 # 1. Issue an AgentPass tied to a named human supervisor and initial scope
@@ -103,11 +126,20 @@ CHILD_PASS=$(conjoiner agentpass attenuate \
   --requested-scope "repo:read,git:commit" \
   --json)
 
-# 3. Mint short-lived, single-use 30s tool execution token on demand
-conjoiner agentpass mint-token \
-  --pass "$CHILD_PASS" \
-  --action "git:commit"
+# 3. Check scope (--dry-run) or mint a short-lived, single-use 30s tool execution token (-q / --raw)
+conjoiner agentpass mint-token --pass "$CHILD_PASS" --action "git:commit" --dry-run
+conjoiner agentpass mint-token --pass "$CHILD_PASS" --action "git:commit" --raw
 ```
+
+### Exit Codes & Mutating vs. Read-Only Boundaries
+
+| Boundary | Commands | Behavior / Side Effects |
+| :--- | :--- | :--- |
+| **Read-Only** | `status`, `doctor` (without `--fix`), `token verify`, `agentpass verify`, `mandate compile`, `ledger verify`, `mcp audit` (without `--purge`), `gate exec --dry-run`, `explain`, `policy`, `completion`, `version` | Never mutates runtime keys, revocations, or executes child processes |
+| **Mutating / Exec** | `token issue\|attenuate\|revoke`, `agentpass issue\|attenuate\|mint-token`, `dpop keygen`, `gate exec` / `run`, `mcp shim`, `doctor --fix` | Generates keys/tokens/DPoP proofs, persists session revocations (`0600`), or executes allowlisted tools |
+
+- **Exit Codes:** `0` ok | `1` runtime error | `2` usage/flag error (`CONJOINER_OUTPUT=json` for `UB-CLI-v2` JSON) | `10` DPoP, scope, revocation, ledger tamper, or policy denial (`UB-MCP-v1`).
+- **Concurrency & Session Isolation (`$N=8$`)**: Set `CONJOINER_RUNTIME_DIR` for isolated key/revocation storage and `CONJOINER_SESSION_ID` (or `FABRIAL_SESSION_ID`) to scope `token revoke` to the current worktree (`--all-sessions` broadcasts globally). Set `CONJOINER_STRICT_MODE=1` to forbid `--allow-unbounded-ceiling`.
 
 ---
 
@@ -119,9 +151,9 @@ Every primary developer use case is backed by dedicated, copy-pasteable recipes 
 | :--- | :--- | :--- |
 | **Ephemeral DPoP Delegation** | Issue 30s TTL ML-DSA-87-bound capability tokens to subagents:<br/>`conjoiner token issue --scope "fs:read:/tmp/workspace" --ttl 30s` | [Guide](docs/use-cases/01-ephemeral-dpop-delegation.md) |
 | **CNSA 2.0 ML-DSA-87 DPoP & TLS 1.3** | Use `kid`-compact `~6.4 KiB` ML-DSA-87 DPoP proofs, SHA-512 intent ledgers, and `SecP384r1MLKEM1024` egress TLS | [Guide](docs/use-cases/cnsa2-mldsa87-ca-and-dpop.md) |
-| **Path-Restricted Attenuation** | Monotonically restrict subagent write capabilities to a subfolder:<br/>`conjoiner token attenuate --token "$PARENT" --restrict-path "./src/components"` | [Guide](docs/use-cases/02-path-restricted-attenuation.md) |
-| **Cryptographic Intent Ledger** | Maintain and verify an immutable Merkle audit trail of all subagent actions:<br/>`conjoiner audit --verify` | [Guide](docs/use-cases/03-cryptographic-intent-ledger.md) |
-| **MCP Repo-Confinement & Inode Pinning** | Prevent traversal & symlink escapes in tool calls (`write_file`/`edit_file`):<br/>`conjoiner gate confinement --root "$PWD" --path "$TARGET"` | `pkg/containment` |
+| **Path-Restricted Attenuation** | Monotonically restrict subagent write capabilities to a subfolder:<br/>`conjoiner token attenuate --parent "$PARENT" --requested-scope "fs:read:./src/components"` | [Guide](docs/use-cases/02-path-restricted-attenuation.md) |
+| **Cryptographic Intent Ledger** | Verify an immutable SHA-512 hash-chained ML-DSA-87 WAL offline (`exit 10` on tampering):<br/>`conjoiner ledger verify --file ~/.conjoiner/sessions/default.wal --json` | [Guide](docs/use-cases/03-cryptographic-intent-ledger.md) |
+| **MCP Repo-Confinement & Shim** | Run fail-closed MCP STDIO shim (`TokenScope ∩ FlagScope`) and audit manifests:<br/>`conjoiner mcp shim --scope "tool:exec:git" --token "$TOKEN_JSON" -- <cmd>` | `pkg/containment` |
 | **In-App AI Blast-Radius Middleware** | Embed deterministic HTTP/MCP adapters (`WrapHTTPHandler`, `WrapMCPToolCall`), strict JSON decoding & 1-flip read-only kill-switches outside the LLM loop (`pkg/aiboundary`):<br/>`go test -race ./pkg/aiboundary/...` | [Guide](docs/use-cases/02-in-app-ai-blast-radius-middleware.md) |
 | **UB-CLI-v2 Concept Explainers** | Progressive-disclosure local architecture explainers (`dpop`, `scope`, `blast-radius`, `kill-switch`, `mcp`):<br/>`conjoiner explain blast-radius --why` | [Guide](docs/use-cases/02-in-app-ai-blast-radius-middleware.md) |
 | **MCP Shim `UB-MCP-v1` Errors & `BLPR-v1` SIR Lineage** | Proxy MCP servers with `FABRIAL_SESSION_ID` + `CONJOINER_SIR_ID` lineage propagation (linking `SignedIntentReceipt.ReceiptID` into downstream `BLPR-v1` `parent_receipts` / `claims`) and `ub-mcp-v1-error.schema.json` `CallToolResult` structured errors (`exit_code: 10`) on DPoP, scope, path containment, or taint denials:<br/>`go test -race ./pkg/mcp/...` | `pkg/mcp` |

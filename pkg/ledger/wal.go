@@ -7,6 +7,7 @@ import (
 	"crypto/sha512"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -369,6 +370,9 @@ func VerifyWAL(reader io.Reader, pubKey *mldsa.PublicKey) ([]*SignedIntentReceip
 	}
 
 	if err := scanner.Err(); err != nil {
+		if errors.Is(err, bufio.ErrTooLong) {
+			return nil, fmt.Errorf("%w: %w", ErrCorruptedWAL, err)
+		}
 		return nil, fmt.Errorf("scanner error: %w", err)
 	}
 

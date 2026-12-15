@@ -226,6 +226,17 @@ func NewTransportShim(cfg Config) (*TransportShim, error) {
 	}
 	cfg.Token = tokStr
 
+	// Resolve active session ID before token verification so session-bound tokens are
+	// fail-closed against CONJOINER_SESSION_ID / FABRIAL_SESSION_ID mismatches.
+	activeSess := strings.TrimSpace(cfg.SessionID)
+	if activeSess == "" {
+		activeSess = strings.TrimSpace(os.Getenv("CONJOINER_SESSION_ID"))
+	}
+	if activeSess == "" {
+		activeSess = strings.TrimSpace(os.Getenv("FABRIAL_SESSION_ID"))
+	}
+	cfg.SessionID = activeSess
+
 	var (
 		scopeSet      attenuation.ScopeSet
 		verifiedToken *token.TaskToken
@@ -243,6 +254,9 @@ func NewTransportShim(cfg Config) (*TransportShim, error) {
 		parsedTok, err := token.ParseAndVerifyToken(tokStr, pubKey, time.Now().UTC())
 		if err != nil {
 			return nil, fmt.Errorf("%w: %w", ErrInvalidShimToken, err)
+		}
+		if activeSess != "" && parsedTok.SessionID != "" && parsedTok.SessionID != activeSess {
+			return nil, fmt.Errorf("%w: token session %q does not match active session %q", ErrInvalidShimToken, parsedTok.SessionID, activeSess)
 		}
 		tokScopes, err := parsedTok.ScopeSet()
 		if err != nil || tokScopes.IsEmpty() {
@@ -337,12 +351,6 @@ func NewTransportShim(cfg Config) (*TransportShim, error) {
 	nonceTracker := cfg.NonceTracker
 	if nonceTracker == nil {
 		nonceTracker = token.NewSessionNonceTracker(token.NewMemoryReplayCache(), 60*time.Second)
-	}
-
-	if strings.TrimSpace(cfg.SessionID) == "" {
-		if fabSess := strings.TrimSpace(os.Getenv("FABRIAL_SESSION_ID")); fabSess != "" {
-			cfg.SessionID = fabSess
-		}
 	}
 
 	wsRoot := strings.TrimSpace(cfg.WorkspaceRoot)

@@ -3,6 +3,8 @@ package token
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -170,61 +172,192 @@ func (s *MemoryRevocationStore) ActiveRevocationsCount() int {
 }
 
 // PersistentRevocationRecord represents an on-disk revocation entry.
+// SessionID scopes the revocation to a single session/worktree when non-empty;
+// an empty SessionID represents a global (--all-sessions) revocation.
 type PersistentRevocationRecord struct {
 	Target    string    `json:"target"` // "jti:...", "sid:...", "sub:..."
+	SessionID string    `json:"session_id,omitempty"`
 	ExpiresAt time.Time `json:"expires_at"`
 	Reason    string    `json:"reason,omitempty"`
 }
 
-// LoadRevocationsFromFile loads active revocations from a JSON file into the store.
+const (
+	maxRevocationsFileBytes = 16 << 20 // 16 MiB
+	revocationsLockName     = ".revocations.lock"
+)
+
+var revocationFileMu sync.Mutex
+
+func readRevocationsInRoot(root *os.Root, fileName, displayPath string) ([]byte, error) {
+	lfi, err := root.Lstat(fileName)
+	if err != nil {
+		return nil, err
+	}
+	if lfi.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("refusing symlinked revocations file %s", displayPath)
+	}
+	if !lfi.Mode().IsRegular() {
+		return nil, fmt.Errorf("revocations path %s is not a regular file", displayPath)
+	}
+	f, err := root.OpenFile(fileName, os.O_RDONLY|openNoFollowFlag, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	fdInfo, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fdInfo.Mode().IsRegular() || !os.SameFile(lfi, fdInfo) {
+		return nil, fmt.Errorf("revocations file %s changed identity during open", displayPath)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxRevocationsFileBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxRevocationsFileBytes {
+		return nil, fmt.Errorf("revocations file %s exceeds %d byte limit", displayPath, maxRevocationsFileBytes)
+	}
+	return data, nil
+}
+
+func readRevocationsSafe(filePath string) ([]byte, error) {
+	cleaned := filepath.Clean(filePath)
+	dir := filepath.Dir(cleaned)
+	base := filepath.Base(cleaned)
+	dirInfo, err := os.Lstat(dir)
+	if err != nil {
+		return nil, err
+	}
+	if dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
+		return nil, fmt.Errorf("refusing symlinked or non-directory revocations directory %s", dir)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	return readRevocationsInRoot(root, base, cleaned)
+}
+
+// LoadRevocationsFromFile loads all active revocations from a JSON file into the store.
 func LoadRevocationsFromFile(store RevocationStore, filePath string) error {
-	data, err := os.ReadFile(filePath)
+	return LoadScopedRevocationsFromFile(store, filePath, "")
+}
+
+// LoadScopedRevocationsFromFile loads active revocations matching activeSessionID
+// (plus global records with empty SessionID). When activeSessionID is empty, all
+// non-expired records are loaded.
+func LoadScopedRevocationsFromFile(store RevocationStore, filePath, activeSessionID string) error {
+	data, err := readRevocationsSafe(filePath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil
 		}
 		return err
 	}
+	if len(strings.TrimSpace(string(data))) == 0 {
+		return nil
+	}
 	var records []PersistentRevocationRecord
 	if err := json.Unmarshal(data, &records); err != nil {
 		return err
 	}
 	now := time.Now().UTC()
+	activeSessionID = strings.TrimSpace(activeSessionID)
 	for _, rec := range records {
-		if now.Before(rec.ExpiresAt) {
-			if strings.HasPrefix(rec.Target, "jti:") {
-				_ = store.RevokeWithReason(strings.TrimPrefix(rec.Target, "jti:"), rec.ExpiresAt, rec.Reason)
-			} else if strings.HasPrefix(rec.Target, "sid:") {
-				_ = store.RevokeSession(strings.TrimPrefix(rec.Target, "sid:"), rec.ExpiresAt)
-			} else if strings.HasPrefix(rec.Target, "sub:") {
-				_ = store.RevokeSubject(strings.TrimPrefix(rec.Target, "sub:"), rec.ExpiresAt)
-			}
+		if !now.Before(rec.ExpiresAt) {
+			continue
+		}
+		if rec.SessionID != "" && activeSessionID != "" && rec.SessionID != activeSessionID {
+			continue
+		}
+		if strings.HasPrefix(rec.Target, "jti:") {
+			_ = store.RevokeWithReason(strings.TrimPrefix(rec.Target, "jti:"), rec.ExpiresAt, rec.Reason)
+		} else if strings.HasPrefix(rec.Target, "sid:") {
+			_ = store.RevokeSession(strings.TrimPrefix(rec.Target, "sid:"), rec.ExpiresAt)
+		} else if strings.HasPrefix(rec.Target, "sub:") {
+			_ = store.RevokeSubject(strings.TrimPrefix(rec.Target, "sub:"), rec.ExpiresAt)
 		}
 	}
 	return nil
 }
 
-// PersistRevocationToFile appends a revocation to a JSON file.
+// PersistRevocationToFile atomically persists a global revocation record (0600).
 func PersistRevocationToFile(filePath string, target string, expiresAt time.Time, reason string) error {
-	dir := filepath.Dir(filePath)
+	return PersistScopedRevocationToFile(filePath, target, "", expiresAt, reason)
+}
+
+// PersistScopedRevocationToFile atomically persists a session-scoped (or global when
+// sessionID is empty) revocation record under os.OpenRoot confinement, O_NOFOLLOW, and
+// cross-process flock serialization (0600). Fail-closed on read/parse corruption.
+func PersistScopedRevocationToFile(filePath, target, sessionID string, expiresAt time.Time, reason string) error {
+	trimmedPath := strings.TrimSpace(filePath)
+	if trimmedPath == "" {
+		return fmt.Errorf("revocations path cannot be empty")
+	}
+	cleaned := filepath.Clean(trimmedPath)
+	dir := filepath.Dir(cleaned)
+	base := filepath.Base(cleaned)
+	if base == "" || base == "." || base == string(filepath.Separator) {
+		return fmt.Errorf("invalid revocations file path %q", filePath)
+	}
+
+	revocationFileMu.Lock()
+	defer revocationFileMu.Unlock()
+
+	if lfi, err := os.Lstat(dir); err == nil && (lfi.Mode()&os.ModeSymlink != 0 || !lfi.IsDir()) {
+		return fmt.Errorf("refusing symlinked or non-directory revocations directory %s", dir)
+	}
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
+	dirInfo, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
+		return fmt.Errorf("refusing symlinked or non-directory revocations directory %s", dir)
+	}
+
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+
+	lockF, err := root.OpenFile(revocationsLockName, os.O_CREATE|os.O_RDWR|openNoFollowFlag, 0600)
+	if err != nil {
+		return fmt.Errorf("failed opening revocations lock file: %w", err)
+	}
+	defer lockF.Close()
+	if err := lockFile(lockF); err != nil {
+		return fmt.Errorf("failed acquiring revocations lock: %w", err)
+	}
+	defer unlockFile(lockF)
 
 	var records []PersistentRevocationRecord
-	if data, err := os.ReadFile(filePath); err == nil {
-		_ = json.Unmarshal(data, &records)
+	data, readErr := readRevocationsInRoot(root, base, cleaned)
+	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+		return fmt.Errorf("failed reading existing revocations %s: %w", cleaned, readErr)
+	}
+	if readErr == nil && len(strings.TrimSpace(string(data))) > 0 {
+		if err := json.Unmarshal(data, &records); err != nil {
+			return fmt.Errorf("corrupt revocations file %s: %w", cleaned, err)
+		}
 	}
 
 	now := time.Now().UTC()
+	sessionID = strings.TrimSpace(sessionID)
 	active := make([]PersistentRevocationRecord, 0, len(records)+1)
 	for _, r := range records {
-		if now.Before(r.ExpiresAt) && r.Target != target {
+		if now.Before(r.ExpiresAt) && !(r.Target == target && r.SessionID == sessionID) {
 			active = append(active, r)
 		}
 	}
 	active = append(active, PersistentRevocationRecord{
 		Target:    target,
+		SessionID: sessionID,
 		ExpiresAt: expiresAt,
 		Reason:    reason,
 	})
@@ -233,5 +366,36 @@ func PersistRevocationToFile(filePath string, target string, expiresAt time.Time
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filePath, out, 0600)
+
+	tmpSuffix, err := GenerateRandomJTI()
+	if err != nil {
+		return fmt.Errorf("failed generating temp revocations suffix: %w", err)
+	}
+	tmpName := ".revocations-tmp-" + tmpSuffix
+	tmp, err := root.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY|openNoFollowFlag, 0600)
+	if err != nil {
+		return err
+	}
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = root.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(out); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := root.Rename(tmpName, base); err != nil {
+		return err
+	}
+	renamed = true
+	return nil
 }

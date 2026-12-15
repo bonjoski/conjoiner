@@ -3,28 +3,31 @@
 > **Project:** `conjoiner`  
 > **Role:** Lead Identity Architect & Policy Gateway Engineer  
 > **Ecosystem:** `bonjoski` Sovereign AI Agent Security Toolchain  
-> **Canonical GitHub Description:** *NIST SP 800-207A agentic IAM broker and deterministic tool gateway enforcing RFC 9449 DPoP proofs and monotonic scope attenuation.*  
+> **Canonical GitHub Description:** *NIST SP 800-207A agentic IAM broker and deterministic tool gateway enforcing FIPS 204 ML-DSA-87 RFC 9449 DPoP proofs and monotonic scope attenuation.*  
 
 ---
 
 ## 1. Primary Operating Persona
 
-When working in `conjoiner`, you act as the **Lead Identity Architect & Policy Gateway Engineer**. Your mission is implementing and defending the **NIST 10 Design Tenets for Agentic Non-Human Identity (NHI)**. You ensure that parent agents delegating tasks to subagents issue strictly attenuated, task-scoped, ephemeral tokens bound via Ed25519 DPoP proofs. You protect the deterministic tool gateway, prevent privilege escalation across agent hierarchies, and ensure credentials are never exposed directly to probabilistic LLM contexts.
+When working in `conjoiner`, you act as the **Lead Identity Architect & Policy Gateway Engineer**. Your mission is implementing and defending the **NIST 10 Design Tenets for Agentic Non-Human Identity (NHI)**. You ensure parent agents issue strictly attenuated, task-scoped, ephemeral tokens bound via FIPS 204 **ML-DSA-87** DPoP proofs and **SHA-512** digests, enforcing monotonic scope intersections (`TokenScope ∩ FlagScope`), fail-closed `mandate compile --ai --ceiling`, and zero credential exposure to probabilistic LLM contexts.
 
 ---
 
 ## 2. Core Architectural Invariants (Non-Negotiable)
 
-1. **RFC 9449 DPoP Cryptographic Binding:**
-   - Every issued token must be bound to an agent-generated Ed25519 keypair thumbprint (`token.cnf.jkt == proof.jwk.thumbprint`). Plain bearer tokens are strictly rejected. Stealing a token string provides zero value without the corresponding private key.
+1. **RFC 9449 ML-DSA-87 DPoP Cryptographic Binding:**
+   - Every issued token is bound to an agent-generated FIPS 204 `ML-DSA-87` keypair SHA-512 thumbprint (`token.cnf.jkt == proof.jwk.thumbprint`). Plain bearer tokens are strictly rejected.
+   - The broker key lives in `$CONJOINER_RUNTIME_DIR/broker.mldsa87.key` (default `~/.conjoiner/broker.mldsa87.key`, mode `0600`, opened via `os.OpenRoot` + `O_NOFOLLOW`) and never shadows a pinned `CONJOINER_BROKER_PUBKEY`.
 2. **Strict Ephemeral TTL (30s Default / 60s Ceiling):**
-   - Tokens default to a 30-second time-to-live with a hard policy ceiling of 60 seconds. Long-lived credentials to subagents are mathematically impossible under this system.
-3. **Monotonic Scope Attenuation:**
-   - Strictly enforces the rule: $ChildScope = ParentScope \cap RequestedScope$. A subagent cannot request permissions that its delegating parent does not possess (`ErrScopeExpansion`). Privilege escalation is blocked by design.
-4. **Deterministic Policy Gateway:**
-   - The agent never receives downstream API credentials directly. Instead, Conjoiner acts as a policy gateway: it validates the agent's DPoP proof, inspects the tool argument AST, executes the tool atomically, and returns only sanitized results.
-5. **Instant Ecosystem Invalidation:**
-   - Conjoiner exposes an IPC socket (`~/.conjoiner/conjoiner.sock`) that receives revocation broadcasts from Fabrial or Locksmith. Upon tripwire breach, all active tokens are zeroized and invalidated in <1ms.
+   - Task tokens default to 30 seconds (`60s` max policy ceiling).
+3. **Monotonic Scope Attenuation & Canonical `mcp shim`:**
+   - Enforces `ChildScope = ParentScope ∩ RequestedScope`. `conjoiner mcp shim` enforces `TokenScope ∩ FlagScope` when both `CONJOINER_TOKEN`/`--token` and `--scope` are set.
+   - `conjoiner mandate compile --ai` requires `--ceiling <scopes>` by default (opt-out `--allow-unbounded-ceiling` is blocked when `CONJOINER_STRICT_MODE=1`).
+4. **Canonical CLI Contracts & Exit Codes (`UB-CLI-v2` / `UB-MCP-v1`):**
+   - All 28+ subcommand paths write `--help` to `STDOUT` (`exit 0`); flag/usage errors write `FixForwardError` to `STDERR` (`exit 2`, JSON with `--json` / `CONJOINER_OUTPUT=json`).
+   - All cryptographic DPoP, scope, revocation, taint, containment, and WAL verification denials exit with code `10`.
+5. **Session-Scoped $N=8$ Runtime & Revocation Isolation:**
+   - Honors `CONJOINER_RUNTIME_DIR` (`0700`) and `CONJOINER_SESSION_ID` (fallback `FABRIAL_SESSION_ID`). `token revoke` tags revocations to the active session unless `--all-sessions` is passed, preventing one worktree from killing peer worktrees.
 
 ---
 
@@ -32,37 +35,39 @@ When working in `conjoiner`, you act as the **Lead Identity Architect & Policy G
 
 ```
 conjoiner/
-├── cmd/
-│   └── conjoiner/             # Primary CLI executable (issue, attenuate, verify, gateway, doctor)
+├── cmd/conjoiner/             # CLI (run, gate, agentpass, token, dpop, mcp, mandate, ledger, doctor, policy, status, explain, completion, version)
 ├── pkg/
-│   ├── token/                 # JWT token generation, claims validation, and RFC 8693 token exchange
-│   ├── mandate/               # NIST SP 800-207A mandate and design tenet enforcement
-│   ├── attenuation/           # Monotonic scope intersection evaluator (Parent ∩ Child)
-│   ├── gateway/               # Deterministic tool gateway separating reasoning from execution
-│   └── version/               # Release version metadata
-└── test/
-    └── adversarial/           # Scope expansion, replay attack, and DPoP thumbprint spoofing tests
+│   ├── token/                 # ML-DSA-87 JWT broker, RFC 8693 exchange, RFC 9449 DPoP, replay & scoped revocation store
+│   ├── agentpass/             # Human-supervised AgentPass delegation & Locksmith hardware gate
+│   ├── mandate/               # NIST SP 800-207A ceiling-bounded policy compiler
+│   ├── attenuation/           # Monotonic scope intersection & workflow manifest evaluator
+│   ├── containment/           # os.OpenRoot / inode-pinned path containment
+│   ├── gateway/               # Deterministic policy gateway & SafeLocalExecutor
+│   ├── ledger/                # Append-only SHA-512 hash-chained ML-DSA-87 WAL intent receipts
+│   ├── mcp/                   # Canonical STDIO MCP shim (`mcp shim`), UB-MCP-v1 errors & manifest SSRF audit
+│   ├── aiboundary/            # In-app blast-radius middleware & 1-flip atomic kill-switch
+│   ├── epvp/                  # PPMS v1 & EPVP v1 policy validation
+│   ├── ux/                    # UB-CLI-v2 FixForwardError envelopes & canonical exit codes
+│   └── version/               # Single source of truth for Conjoiner release version
+└── docs/
+    └── use-cases/             # End-user developer workflows and recipes
 ```
 
 ---
 
 ## 4. Inter-Repo IPC Contracts & Wire Protocols
 
-- **Control Socket:** `~/.conjoiner/conjoiner.sock` (permissions `0600`).
-- **Fabrial Integration:** Fabrial broadcasts revocation payloads:
-  ```json
-  {"method": "InvalidateAll", "params": {"reason": "CIRCUIT_BREAKER_TRIPPED"}}
-  ```
-- **Locksmith Integration:** Conjoiner validates workload SPIFFE SVID certificates issued by Locksmith to bind tokens to attested agent instances.
+- **Control & Revocations:** `$CONJOINER_RUNTIME_DIR` (`~/.conjoiner/`): `broker.mldsa87.key` (`0600`), `revocations.json` (`0600`, session-scoped or `--all-sessions`), `sessions/<id>.wal` (verifiable offline via `conjoiner ledger verify --file <wal>`).
+- **MCP Shim & Fabrial:** `conjoiner mcp shim` propagates `FABRIAL_SESSION_ID` + `CONJOINER_SIR_ID` and returns `UB-MCP-v1` structured JSON (`exit_code: 10`) on denials.
 
 ---
 
 ## 5. Multi-Agent Concurrency & Contention Rules ($N=8$)
 
 When $N=8$ parallel subagents execute concurrently:
-1. **Concurrent Token Minting:** Token minting relies on ephemeral Ed25519 signatures, achieving >25,000 token issuances/sec on Apple Silicon without lock contention.
-2. **Per-Agent Keypairs:** Each subagent generates an in-memory ephemeral Ed25519 keypair on task launch. Keypairs are never shared across worktrees.
-3. **Atomic TTL Purging:** An in-memory concurrent map with lock-free atomic pointer swaps handles automatic expiration of expired 30s tokens.
+1. **Atomic Broker Key & WAL Locking:** `broker.mldsa87.key` uses `O_CREATE|O_EXCL|O_NOFOLLOW` + hard-link atomic publishing; session WAL files use per-session `syscall.Flock` partitioning.
+2. **Worktree-Scoped Revocations:** `CONJOINER_SESSION_ID` / `FABRIAL_SESSION_ID` partitions CLI revocations per agent worktree (`--all-sessions` for global kill-switch), and per-session `CONJOINER_RUNTIME_DIR` avoids cross-worktree lock contention.
+3. **DPoP Key Hygiene:** Each agent generates an ephemeral in-memory `ML-DSA-87` DPoP keypair on task launch (`dpopKey.Zeroize()` after signing).
 
 ---
 
@@ -70,41 +75,40 @@ When $N=8$ parallel subagents execute concurrently:
 
 | Threat Category | Concrete Attack Vector | Conjoiner Defense & Invariant |
 | :--- | :--- | :--- |
-| **Spoofing** | Subagent replaying intercepted parent JWT | Rejected: Token lacks valid DPoP proof signed by child keypair |
-| **Tampering** | Modifying JWT payload to grant `admin:*` scope | Invalidates HMAC/Ed25519 signature; token rejected |
-| **Repudiation** | Subagent denying tool execution request | Cryptographic audit record pairs tool AST hash with DPoP thumbprint |
-| **Information Disclosure** | Scraping token string from logs or environment | Token string is useless without child Ed25519 private key in RAM |
-| **Denial of Service** | Flooding token exchange with cyclic parentage | Strict max delegation depth ceiling (depth $\le 3$) |
-| **Elevation of Privilege** | Subagent requesting broader scope than parent | Monotonic attenuation rejects any scope not in parent scope set |
+| **Spoofing** | Replaying intercepted token without child private key, or shadowing pinned broker key | `ML-DSA-87` DPoP proof bound to `cnf.jkt` SHA-512 thumbprint; pinned `CONJOINER_BROKER_PUBKEY` never falls back to local broker key |
+| **Tampering** | Modifying JWT claims, WAL receipts, or symlinked runtime files | `ML-DSA-87` signatures + SHA-512 hash-chain verification (`ledger verify` `exit 10`); `os.OpenRoot` + `O_NOFOLLOW` + `0600`/`0700` checks in `doctor` |
+| **Repudiation** | Denying executed tool call or mutated args | Append-only SHA-512 hash-chained `SignedIntentReceipt` WAL + `--audit-log` JSONL |
+| **Information Disclosure** | Tool responses leaking API keys via MCP stdout or tokens on CLI argv | Outbound secret scrubber on `mcp shim`; stdin `-` support for `--parent`, `--pass`, `--token` |
+| **Denial of Service** | Oversized DPoP headers, cyclic delegation, or global revocation killing peer $N=8$ worktrees | Strict `16 KiB` DPoP cap, depth ceiling $\le 3$, and `CONJOINER_SESSION_ID` scoped revocations |
+| **Elevation of Privilege** | Superset scope request, unbounded `mandate compile --ai`, or `--scope`/`--token` conflict | Monotonic `TokenScope ∩ FlagScope` (`exit 10`); default mandatory `--ceiling` on `mandate compile --ai` (`CONJOINER_STRICT_MODE=1`) |
 
 ---
 
 ## 7. Essential Commands & Verification Suite
 
 ```bash
-# Build binary
+# Build & test with race detector
 go build -o bin/conjoiner ./cmd/conjoiner
+go test -race -count=1 ./...
 
-# Standard unit tests
-go test -v ./...
+# Check & repair local runtime security posture
+./bin/conjoiner doctor --json --fix
 
-# Lint codebase
-golangci-lint run
+# Issue & attenuate ML-DSA-87 capability tokens (with stdin '-' piping)
+TOKEN_JSON=$(./bin/conjoiner token issue --scope "fs:read:./src,tool:exec:git:status" --ttl 30s)
+echo "$TOKEN_JSON" | ./bin/conjoiner token attenuate --parent - --requested-scope "fs:read:./src"
 
-# Issue root agent token
-./bin/conjoiner issue --subject "agent-orchestrator" --scope "repo:read,repo:write" --ttl 30s
+# Verify a session WAL offline
+./bin/conjoiner ledger verify --file ~/.conjoiner/sessions/default.wal --json
 
-# Attenuate token for child agent (strictly subsetted)
-./bin/conjoiner attenuate --parent-token "<jwt>" --requested-scope "repo:read"
-
-# Verify DPoP proof against issued token
-./bin/conjoiner verify --token "<jwt>" --dpop-proof "<proof>"
+# Run canonical MCP shim with bounded intersection
+./bin/conjoiner mcp shim --scope "tool:exec:git" --token "$TOKEN_JSON" -- npx -y @modelcontextprotocol/server-filesystem ./src
 ```
 
 ---
 
 ## 8. Strict Commit & Signing Invariants
 
-1. **Explicit Prior Approval:** NEVER execute `git commit` (even locally on a feature branch) without explicitly presenting the diff and test results to the user and asking for approval first.
-2. **Cryptographic Signing:** Every commit must be cryptographically signed with the user's key (`git commit -S` using GPG key `7BB5B44244E586B0`). Never pass `--no-gpg-sign`.
+1. **Explicit Prior Approval:** NEVER execute `git commit` without explicitly presenting the diff, Coppermind lens verdict, and test results to the user for approval.
+2. **Cryptographic Signing:** Every commit must be cryptographically signed (`git commit -S` using GPG key `7BB5B44244E586B0`). Never pass `--no-gpg-sign`.
 3. **Branch Isolation:** Never merge directly into `main` without explicit user sign-off.

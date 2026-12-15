@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/bonjoski/conjoiner/pkg/token"
 	"github.com/bonjoski/conjoiner/pkg/ux"
 	"github.com/bonjoski/conjoiner/pkg/version"
 )
@@ -131,39 +132,64 @@ func runStatus(args []string, stdout io.Writer) int {
 func runStatusIO(args []string, stdout, stderr io.Writer) int {
 	asJSON := resolveJSONFlag(args, defaultJSONOutput())
 	showWhy := resolveBoolFlag(args, "why")
+	allSessions := resolveBoolFlag(args, "all-sessions")
 	for _, a := range args {
 		switch {
-		case a == "--json" || a == "-json":
-			// handled via resolveJSONFlag
+		case a == "--json" || a == "-json" || a == "--all-sessions" || a == "-all-sessions":
+			// handled via flags
+		case strings.HasPrefix(a, "--all-sessions=") || strings.HasPrefix(a, "-all-sessions="):
+			v := a[strings.IndexByte(a, '=')+1:]
+			if _, err := strconv.ParseBool(v); err != nil {
+				return renderUsageErr(stderr, "CONJOINER_STATUS_FLAGS", fmt.Sprintf("invalid boolean value %q for --all-sessions", v), "conjoiner status [--why] [--json] [--all-sessions]", asJSON, showWhy)
+			}
 		case strings.HasPrefix(a, "--json=") || strings.HasPrefix(a, "-json="):
 			v := a[strings.IndexByte(a, '=')+1:]
 			if _, err := strconv.ParseBool(v); err != nil {
-				return renderUsageErr(stderr, "CONJOINER_STATUS_FLAGS", fmt.Sprintf("invalid boolean value %q for --json", v), "conjoiner status [--why] [--json]", asJSON, showWhy)
+				return renderUsageErr(stderr, "CONJOINER_STATUS_FLAGS", fmt.Sprintf("invalid boolean value %q for --json", v), "conjoiner status [--why] [--json] [--all-sessions]", asJSON, showWhy)
 			}
 		case a == "--why" || a == "-why":
 			// handled via resolveBoolFlag
 		case strings.HasPrefix(a, "--why=") || strings.HasPrefix(a, "-why="):
 			v := a[strings.IndexByte(a, '=')+1:]
 			if _, err := strconv.ParseBool(v); err != nil {
-				return renderUsageErr(stderr, "CONJOINER_STATUS_FLAGS", fmt.Sprintf("invalid boolean value %q for --why", v), "conjoiner status [--why] [--json]", asJSON, showWhy)
+				return renderUsageErr(stderr, "CONJOINER_STATUS_FLAGS", fmt.Sprintf("invalid boolean value %q for --why", v), "conjoiner status [--why] [--json] [--all-sessions]", asJSON, showWhy)
 			}
 		case isHelpArg(a):
-			_, _ = fmt.Fprintln(stdout, "Usage: conjoiner status [--why] [--json]")
+			_, _ = fmt.Fprintln(stdout, "Usage: conjoiner status [--why] [--json] [--all-sessions]")
 			return ux.ExitOK
 		case strings.HasPrefix(a, "-"):
-			return renderUsageErr(stderr, "CONJOINER_STATUS_FLAGS", fmt.Sprintf("unknown flag %q", a), "conjoiner status [--why] [--json]", asJSON, showWhy)
+			return renderUsageErr(stderr, "CONJOINER_STATUS_FLAGS", fmt.Sprintf("unknown flag %q", a), "conjoiner status [--why] [--json] [--all-sessions]", asJSON, showWhy)
 		default:
-			return renderUsageErr(stderr, "CONJOINER_STATUS_ARGS", fmt.Sprintf("unexpected argument %q", a), "conjoiner status [--why] [--json]", asJSON, showWhy)
+			return renderUsageErr(stderr, "CONJOINER_STATUS_ARGS", fmt.Sprintf("unexpected argument %q", a), "conjoiner status [--why] [--json] [--all-sessions]", asJSON, showWhy)
 		}
 	}
 
+	runtimeDir, _ := resolveConjoinerRuntimeDir()
 	revPath := getRevocationsFilePath()
+	sessID := resolveActiveSessionID()
+	activeRevCount := token.DefaultRevocationStore.ActiveRevocationsCount()
+	if revPath != "" {
+		scopedStore := token.NewMemoryRevocationStore()
+		filterSess := sessID
+		if allSessions {
+			filterSess = ""
+		}
+		if err := token.LoadScopedRevocationsFromFile(scopedStore, revPath, filterSess); err == nil {
+			activeRevCount = scopedStore.ActiveRevocationsCount()
+		}
+	}
+
 	status := map[string]any{
-		"tool":             "conjoiner",
-		"version":          version.Version,
-		"mode":             "local-sovereign-broker",
-		"revocations_file": revPath,
-		"aiboundary_ready": true,
+		"tool":               "conjoiner",
+		"version":            version.Version,
+		"mode":               "local-sovereign-broker",
+		"runtime_dir":        runtimeDir,
+		"session_id":         sessID,
+		"all_sessions":       allSessions,
+		"strict_mode":        isConjoinerStrictMode(),
+		"revocations_file":   revPath,
+		"active_revocations": activeRevCount,
+		"aiboundary_ready":   true,
 	}
 
 	if asJSON {
@@ -174,8 +200,9 @@ func runStatusIO(args []string, stdout, stderr io.Writer) int {
 	}
 
 	_, _ = fmt.Fprintf(stdout, "✓ conjoiner %s (local sovereign broker & in-app aiboundary library ready)\n", version.Version)
-	if revPath != "" {
-		_, _ = fmt.Fprintf(stdout, "  Revocations: %s\n", ux.SanitizeSingleLine(revPath))
+	if runtimeDir != "" {
+		_, _ = fmt.Fprintf(stdout, "  Runtime Dir: %s | Session: %s | Active Revocations: %d\n",
+			ux.SanitizeSingleLine(runtimeDir), ux.SanitizeSingleLine(sessID), activeRevCount)
 	}
 	if showWhy {
 		_, _ = fmt.Fprintln(stdout, "  Why: Conjoiner runs 100% locally on your workstation using RFC 9449 DPoP keys and in-process aiboundary middleware (zero cloud IdP or inline proxy required).")

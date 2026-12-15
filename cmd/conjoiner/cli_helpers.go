@@ -6,12 +6,71 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"runtime/debug"
 	"strconv"
 	"strings"
 
 	"github.com/bonjoski/conjoiner/pkg/ux"
 )
+
+func isConjoinerStrictMode() bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv("CONJOINER_STRICT_MODE")))
+	return v == "1" || v == "true" || v == "yes"
+}
+
+func resolveActiveSessionID() string {
+	if s := strings.TrimSpace(os.Getenv("CONJOINER_SESSION_ID")); s != "" {
+		return s
+	}
+	return strings.TrimSpace(os.Getenv("FABRIAL_SESSION_ID"))
+}
+
+// resolveConjoinerRuntimeDir resolves CONJOINER_RUNTIME_DIR (or ~/.conjoiner), refusing symlinked directories.
+func resolveConjoinerRuntimeDir() (string, error) {
+	var dir string
+	if envDir := strings.TrimSpace(os.Getenv("CONJOINER_RUNTIME_DIR")); envDir != "" {
+		dir = filepath.Clean(envDir)
+	} else {
+		home, err := os.UserHomeDir()
+		if err != nil || strings.TrimSpace(home) == "" {
+			return "", fmt.Errorf("cannot resolve user home directory for conjoiner runtime dir: %w", err)
+		}
+		dir = filepath.Join(home, ".conjoiner")
+	}
+
+	if fi, err := os.Lstat(dir); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+			return "", fmt.Errorf("refusing symlinked or non-directory conjoiner runtime path %s", dir)
+		}
+	} else if !os.IsNotExist(err) {
+		return "", fmt.Errorf("failed stating runtime dir %s: %w", dir, err)
+	}
+	return dir, nil
+}
+
+const maxStdinTokenBytes = 1 << 20 // 1 MiB max stdin token/pass input
+
+func resolveValueOrStdin(flagVal string, stdin io.Reader, flagName string) (string, error) {
+	if strings.TrimSpace(flagVal) != "-" {
+		return flagVal, nil
+	}
+	if stdin == nil {
+		stdin = os.Stdin
+	}
+	raw, err := io.ReadAll(io.LimitReader(stdin, maxStdinTokenBytes+1))
+	if err != nil {
+		return "", fmt.Errorf("failed reading %s from stdin: %w", flagName, err)
+	}
+	if len(raw) > maxStdinTokenBytes {
+		return "", fmt.Errorf("%s from stdin exceeds %d-byte limit", flagName, maxStdinTokenBytes)
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return "", fmt.Errorf("%s received empty stdin input ('-')", flagName)
+	}
+	return trimmed, nil
+}
 
 func defaultJSONOutput() bool {
 	return strings.EqualFold(strings.TrimSpace(os.Getenv("CONJOINER_OUTPUT")), "json")

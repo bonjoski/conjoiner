@@ -2,6 +2,8 @@ package token
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -122,5 +124,93 @@ func TestMemoryRevocationStore_ConcurrentN8Stress(t *testing.T) {
 
 	if store.ActiveRevocationsCount() == 0 {
 		t.Fatal("Expected non-zero active revocations after concurrent run")
+	}
+}
+
+func TestPersistentScopedRevocation_N8Isolation(t *testing.T) {
+	revFile := filepath.Join(t.TempDir(), "revocations.json")
+	exp := time.Now().UTC().Add(1 * time.Hour)
+
+	// Persist session-1 revocation, session-2 revocation, and a global (--all-sessions) revocation.
+	if err := PersistScopedRevocationToFile(revFile, "jti:jti-s1", "sess-1", exp, "worktree-1"); err != nil {
+		t.Fatalf("persist sess-1: %v", err)
+	}
+	if err := PersistScopedRevocationToFile(revFile, "jti:jti-s2", "sess-2", exp, "worktree-2"); err != nil {
+		t.Fatalf("persist sess-2: %v", err)
+	}
+	if err := PersistScopedRevocationToFile(revFile, "jti:jti-global", "", exp, "all-sessions"); err != nil {
+		t.Fatalf("persist global: %v", err)
+	}
+
+	info, err := os.Lstat(revFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0600 {
+		t.Fatalf("expected 0600 mode on revocations.json, got %04o", info.Mode().Perm())
+	}
+
+	// Session 1 sees jti-s1 and jti-global, but NOT jti-s2.
+	s1 := NewMemoryRevocationStore()
+	if err := LoadScopedRevocationsFromFile(s1, revFile, "sess-1"); err != nil {
+		t.Fatal(err)
+	}
+	if !s1.IsRevoked("jti-s1", "", "") || !s1.IsRevoked("jti-global", "", "") {
+		t.Fatal("session 1 should see its own revocation and global revocations")
+	}
+	if s1.IsRevoked("jti-s2", "", "") {
+		t.Fatal("session 1 must NOT see session 2's scoped revocation")
+	}
+
+	// Session 2 sees jti-s2 and jti-global, but NOT jti-s1.
+	s2 := NewMemoryRevocationStore()
+	if err := LoadScopedRevocationsFromFile(s2, revFile, "sess-2"); err != nil {
+		t.Fatal(err)
+	}
+	if !s2.IsRevoked("jti-s2", "", "") || !s2.IsRevoked("jti-global", "", "") {
+		t.Fatal("session 2 should see its own revocation and global revocations")
+	}
+	if s2.IsRevoked("jti-s1", "", "") {
+		t.Fatal("session 2 must NOT see session 1's scoped revocation")
+	}
+
+	// Corrupt revocations.json must fail closed and NOT be overwritten.
+	corruptFile := filepath.Join(t.TempDir(), "revocations.json")
+	if err := os.WriteFile(corruptFile, []byte("{corrupt-json"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := PersistScopedRevocationToFile(corruptFile, "jti:new", "sess-1", exp, "test"); err == nil {
+		t.Fatal("expected PersistScopedRevocationToFile to fail closed on corrupt revocations.json")
+	}
+	after, err := os.ReadFile(corruptFile)
+	if err != nil || string(after) != "{corrupt-json" {
+		t.Fatalf("corrupt revocations.json was modified or overwritten: err=%v data=%q", err, string(after))
+	}
+
+	// N=8 parallel writer stress under lockFile preserves all 8 entries without loss.
+	stressFile := filepath.Join(t.TempDir(), "stress-revocations.json")
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for i := 0; i < 8; i++ {
+		i := i
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := PersistScopedRevocationToFile(stressFile, fmt.Sprintf("jti:w-%d", i), fmt.Sprintf("sess-%d", i), exp, "n8"); err != nil {
+				errs <- err
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("parallel PersistScopedRevocationToFile error: %v", err)
+	}
+	stressStore := NewMemoryRevocationStore()
+	if err := LoadScopedRevocationsFromFile(stressStore, stressFile, ""); err != nil {
+		t.Fatal(err)
+	}
+	if got := stressStore.ActiveRevocationsCount(); got != 8 {
+		t.Fatalf("expected all 8 parallel revocations preserved, got %d", got)
 	}
 }

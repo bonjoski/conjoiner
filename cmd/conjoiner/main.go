@@ -163,35 +163,153 @@ func getOrGenerateBrokerKeys() (*RootKeyStorage, error) {
 		return &RootKeyStorage{PrivateKey: priv, PublicKey: priv.PublicKey()}, nil
 	}
 
-	// 2. Load or atomically initialize ~/.conjoiner/broker.mldsa87.key fail-closed
-	home, err := os.UserHomeDir()
-	if err != nil || strings.TrimSpace(home) == "" {
-		return nil, fmt.Errorf("cannot resolve user home directory for broker key storage: %w", err)
+	// 2. Load or atomically initialize ~/.conjoiner/broker.mldsa87.key (or CONJOINER_RUNTIME_DIR) fail-closed
+	dir, err := resolveConjoinerRuntimeDir()
+	if err != nil {
+		return nil, err
 	}
-	return loadOrCreateBrokerKeyFile(filepath.Join(home, ".conjoiner"))
+	return loadOrCreateBrokerKeyFile(dir)
+}
+
+type dryRunToolExecutor struct{}
+
+func (d *dryRunToolExecutor) Execute(_ context.Context, _ gateway.ExecutionContext) (*gateway.ExecutionResult, error) {
+	return &gateway.ExecutionResult{
+		ExitCode: 0,
+	}, nil
+}
+
+func resolveBrokerPublicKey() (*mldsa.PublicKey, error) {
+	if pubSpec := strings.TrimSpace(os.Getenv("CONJOINER_BROKER_PUBKEY")); pubSpec != "" {
+		decoded, err := base64.StdEncoding.DecodeString(pubSpec)
+		if err != nil {
+			decodedURL, uerr := base64.RawURLEncoding.DecodeString(pubSpec)
+			if uerr != nil {
+				return nil, fmt.Errorf("invalid base64 CONJOINER_BROKER_PUBKEY: %w", err)
+			}
+			decoded = decodedURL
+		}
+		pub, err := mldsa.NewPublicKey(mldsa.MLDSA87(), decoded)
+		if err != nil {
+			return nil, fmt.Errorf("invalid ML-DSA-87 CONJOINER_BROKER_PUBKEY: %w", err)
+		}
+		return pub, nil
+	}
+	if privBase64 := strings.TrimSpace(os.Getenv("CONJOINER_ROOT_KEY")); privBase64 != "" {
+		seed, err := base64.StdEncoding.DecodeString(privBase64)
+		if err != nil {
+			return nil, fmt.Errorf("failed decoding CONJOINER_ROOT_KEY: %w", err)
+		}
+		defer clear(seed)
+		if len(seed) != token.MLDSA87SeedSize {
+			return nil, fmt.Errorf("invalid CONJOINER_ROOT_KEY seed length %d (expected %d)", len(seed), token.MLDSA87SeedSize)
+		}
+		priv, err := mldsa.NewPrivateKey(mldsa.MLDSA87(), seed)
+		if err != nil {
+			return nil, fmt.Errorf("failed instantiating ML-DSA-87 key from CONJOINER_ROOT_KEY: %w", err)
+		}
+		return priv.PublicKey(), nil
+	}
+	dir, err := resolveConjoinerRuntimeDir()
+	if err != nil {
+		return nil, err
+	}
+	dirInfo, err := os.Lstat(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, fmt.Errorf("broker public key not initialized in %s (set CONJOINER_BROKER_PUBKEY or issue a token first)", dir)
+		}
+		return nil, fmt.Errorf("failed stating broker key directory %s: %w", dir, err)
+	}
+	if dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
+		return nil, fmt.Errorf("refusing symlinked or non-directory broker key path %s", dir)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, fmt.Errorf("failed confining broker key directory %s: %w", dir, err)
+	}
+	defer func() { _ = root.Close() }()
+
+	const keyName = "broker.mldsa87.key"
+	lfi, err := root.Lstat(keyName)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, fmt.Errorf("broker public key not initialized at %s (set CONJOINER_BROKER_PUBKEY or issue a token first)", filepath.Join(dir, keyName))
+		}
+		return nil, fmt.Errorf("failed stating broker key %s: %w", filepath.Join(dir, keyName), err)
+	}
+	if lfi.Mode()&os.ModeSymlink != 0 || !lfi.Mode().IsRegular() {
+		return nil, fmt.Errorf("refusing symlinked or non-regular broker key %s", filepath.Join(dir, keyName))
+	}
+	f, err := root.OpenFile(keyName, os.O_RDONLY|openNoFollowFlag, 0)
+	if err != nil {
+		return nil, fmt.Errorf("failed opening broker key %s: %w", filepath.Join(dir, keyName), err)
+	}
+	defer func() { _ = f.Close() }()
+	fdInfo, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("failed stating broker key fd: %w", err)
+	}
+	if !fdInfo.Mode().IsRegular() || !os.SameFile(lfi, fdInfo) {
+		return nil, fmt.Errorf("refusing broker key whose file identity changed during open")
+	}
+	if fdInfo.Mode().Perm() != 0600 {
+		return nil, fmt.Errorf("refusing broker key %s with insecure permissions %04o (expected 0600)", filepath.Join(dir, keyName), fdInfo.Mode().Perm())
+	}
+	data, err := io.ReadAll(io.LimitReader(f, token.MLDSA87SeedSize+1))
+	if err != nil {
+		return nil, fmt.Errorf("failed reading broker key: %w", err)
+	}
+	defer clear(data)
+	if len(data) != token.MLDSA87SeedSize {
+		return nil, fmt.Errorf("corrupt broker key %s: expected %d-byte ML-DSA-87 seed, got %d bytes", filepath.Join(dir, keyName), token.MLDSA87SeedSize, len(data))
+	}
+	priv, err := mldsa.NewPrivateKey(mldsa.MLDSA87(), data)
+	if err != nil {
+		return nil, fmt.Errorf("failed instantiating ML-DSA-87 broker key: %w", err)
+	}
+	return priv.PublicKey(), nil
+}
+
+func enforceSessionIsolation(claimSessionID string) error {
+	activeSess := resolveActiveSessionID()
+	if activeSess != "" && claimSessionID != "" && claimSessionID != activeSess {
+		return fmt.Errorf("session %q does not match active CONJOINER_SESSION_ID %q", claimSessionID, activeSess)
+	}
+	return nil
+}
+
+func enforceTokenSessionIsolation(tok *token.TaskToken) error {
+	if tok == nil {
+		return errors.New("token is nil")
+	}
+	return enforceSessionIsolation(tok.SessionID)
 }
 
 func getRevocationsFilePath() string {
 	if p := os.Getenv("CONJOINER_REVOCATIONS_FILE"); p != "" {
 		return p
 	}
-	if home, err := os.UserHomeDir(); err == nil {
-		return filepath.Join(home, ".conjoiner", "revocations.json")
+	if dir, err := resolveConjoinerRuntimeDir(); err == nil && dir != "" {
+		return filepath.Join(dir, "revocations.json")
 	}
 	return ""
 }
 
-func initRevocations() {
+func initRevocations() error {
 	if path := getRevocationsFilePath(); path != "" {
-		_ = token.LoadRevocationsFromFile(token.DefaultRevocationStore, path)
+		return token.LoadScopedRevocationsFromFile(token.DefaultRevocationStore, path, resolveActiveSessionID())
 	}
+	return nil
 }
 
 func main() {
-	initRevocations()
-
 	exeName := filepath.Base(os.Args[0])
 	if exeName == "mcp-conjoiner-proxy" {
+		if err := initRevocations(); err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "Error loading revocations store: %v\n", err)
+			os.Exit(ux.ExitPolicyDeny)
+		}
 		os.Exit(runMCPShimCommand(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 	}
 
@@ -207,18 +325,30 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	sub := args[0]
 	rest := args[1:]
 	switch sub {
+	case "token", "agentpass", "pass", "dpop", "gate", "run", "exec", "mandate", "ledger", "mcp", "mcp-shim", "mcp-proxy", "status":
+		if err := initRevocations(); err != nil {
+			return renderPolicyDeny(stderr, "CONJOINER_REVOCATIONS_LOAD_FAILED", fmt.Sprintf("Failed loading revocations store: %v", err), "conjoiner doctor", "Revocation store failed integrity or symlink checks; refusing fail-open execution.", "dpop", resolveJSONFlag(args, defaultJSONOutput()), resolveBoolFlag(args, "why"))
+		}
+	}
+	switch sub {
 	case "token":
-		return runTokenCommand(rest, stdout, stderr)
+		return runTokenCommand(rest, stdin, stdout, stderr)
 	case "agentpass", "pass":
-		return runAgentPassCommand(rest, stdout, stderr)
+		return runAgentPassCommand(rest, stdin, stdout, stderr)
 	case "dpop":
 		return runDPoPCommand(rest, stdout, stderr)
 	case "gate":
-		return runGateCommand(rest, stdout, stderr)
+		return runGateCommand(rest, stdin, stdout, stderr)
 	case "run", "exec":
-		return runGateCommand(append([]string{"exec"}, rest...), stdout, stderr)
+		return runGateCommand(append([]string{"exec"}, rest...), stdin, stdout, stderr)
 	case "mandate":
 		return runMandateCommand(rest, stdout, stderr)
+	case "ledger":
+		return runLedgerCommand(rest, stdout, stderr)
+	case "doctor":
+		return runDoctorCommand(rest, stdout, stderr)
+	case "completion":
+		return runCompletionCommand(rest, stdout, stderr)
 	case "mcp":
 		return runMCPCommand(rest, stdin, stdout, stderr)
 	case "mcp-shim", "mcp-proxy":
@@ -255,7 +385,7 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			Summary:        fmt.Sprintf("Unknown command %q", sub),
 			RemediationCmd: "conjoiner --help",
 			WhyOneLiner:    "Run `conjoiner explain dpop` or `conjoiner --help` to see available local commands.",
-			DeepWhy:        "Available commands: run, agentpass, token, dpop, gate, mandate, mcp, explain, policy, status, version, help.",
+			DeepWhy:        "Available commands: run, agentpass, token, dpop, gate, mandate, mcp, ledger, doctor, explain, policy, status, completion, version, help.",
 			ExitCode:       ux.ExitUsageErr,
 		}
 		_ = ffe.Render(stderr, asJSON, showWhy)
@@ -298,37 +428,45 @@ Usage:
 
 Core Execution & Identity:
   run        Run a command through the policy gate (alias for gate exec)
-  gate       Deterministic policy gateway execution (exec)
+  gate       Deterministic policy gateway execution (exec [--dry-run])
   agentpass  Accountable, human-supervised AgentPass sessions (issue, attenuate, verify, mint-token, exec)
-  token      Manage ML-DSA-87 DPoP task tokens (issue, attenuate, verify, revoke)
+  token      Manage ML-DSA-87 DPoP task tokens (issue, attenuate, verify, revoke [--all-sessions])
   dpop       Manage ephemeral FIPS 204 ML-DSA-87 DPoP keypairs (keygen)
 
-MCP & Mandate Security:
+MCP, Mandate & Ledger Security:
   mcp        MCP transport shim & manifest auditing (shim, audit)
-  mandate    Compile natural language security mandates into capability scopes (compile)
+  mandate    Compile natural language security mandates into bounded capability scopes (compile --ceiling ...)
+  ledger     Verify SHA-512 hash-chained ML-DSA-87 WAL intent ledgers (verify)
   policy     Inspect or validate PPMS/EPVP policy manifests (manifest, validate)
 
 Diagnostics & Help:
-  status     Show local Conjoiner broker and aiboundary readiness [--why] [--json]
+  doctor     Verify/repair runtime dir (0700), broker key (0600), and session posture [--json] [--fix]
+  status     Show local Conjoiner broker, session scope, and revocation readiness [--why] [--json]
   explain    Explain security concepts (dpop, scope, blast-radius, kill-switch, mcp) [--why] [--json]
+  completion Generate shell completion scripts (bash, zsh, fish)
   version    Display Conjoiner version and build provenance [--json]
 
+Start Here:
+  1. conjoiner doctor --fix
+  2. TOKEN_JSON=$(conjoiner token issue --scope "fs:read:./src" --ttl 30s)
+  3. conjoiner mandate compile --ceiling "fs:read:./src" "read files in ./src"
+
 Exit Codes:
-  0  ok | 1  runtime error | 2  usage/flag error | 10  DPoP/scope/policy denial
+  0  ok | 1  runtime error | 2  usage/flag error | 10  DPoP/scope/ledger/policy denial
 
 Run `+"`conjoiner <command> --help`"+` for subcommand usage and flags.
 `, version.Version)
 }
 
 // Token CLI subcommands
-func runTokenCommand(args []string, stdout, stderr io.Writer) int {
+func runTokenCommand(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	const tokenUsage = `Usage: conjoiner token <issue|attenuate|verify|revoke> [flags]
 
 Subcommands:
   issue      --scope <scopes> [--ttl 30s] [--sub agent-root]
-  attenuate  --parent <jwt|json> --requested-scope <scopes> [--parent-dpop <jwt>] [--ttl 30s]
-  verify     --token <jwt>
-  revoke     --jti <id> [--reason <reason>] [--ttl 24h]
+  attenuate  --parent <jwt|json|-> --requested-scope <scopes> [--parent-dpop <jwt>] [--ttl 30s]
+  verify     --token <jwt|json|->
+  revoke     --jti <id> [--reason <reason>] [--ttl 24h] [--all-sessions]
 
 Run ` + "`conjoiner token <subcommand> --help`" + ` for detailed flags.`
 
@@ -385,6 +523,7 @@ Run ` + "`conjoiner token <subcommand> --help`" + ` for detailed flags.`
 		ctx := context.Background()
 		tok, signedToken, err := broker.IssueRootToken(ctx, token.RootTokenRequest{
 			Subject:        *subFlag,
+			SessionID:      resolveActiveSessionID(),
 			Scopes:         scopes,
 			TTL:            *ttlFlag,
 			DPoPThumbprint: dpopKey.Thumbprint(),
@@ -431,10 +570,15 @@ Run ` + "`conjoiner token <subcommand> --help`" + ` for detailed flags.`
 			return renderUsageErr(stderr, "CONJOINER_TOKEN_ATTENUATE_MISSING_ARGS", "--parent and --requested-scope are required", "conjoiner token attenuate --parent \"$TOKEN_JSON\" --requested-scope fs:read:./src", *asJSON, *showWhy)
 		}
 
+		parentVal, pErr := resolveValueOrStdin(*parentFlag, stdin, "--parent")
+		if pErr != nil {
+			return renderUsageErr(stderr, "CONJOINER_TOKEN_ATTENUATE_MISSING_ARGS", pErr.Error(), "conjoiner token attenuate --parent \"$TOKEN_JSON\" --requested-scope fs:read:./src", *asJSON, *showWhy)
+		}
+
 		exchangeURI := token.DefaultExchangeURI
 
 		// Extract parent token string (may be raw JWT or JSON object)
-		parentJWT := *parentFlag
+		parentJWT := parentVal
 		parentProof := *parentDPoPFlag
 		if strings.HasPrefix(strings.TrimSpace(parentJWT), "{") {
 			var parsed map[string]any
@@ -464,6 +608,12 @@ Run ` + "`conjoiner token <subcommand> --help`" + ` for detailed flags.`
 		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "Error: %v\n", err)
 			return ux.ExitGeneralErr
+		}
+
+		if parentTok, ptErr := token.ParseAndVerifyToken(parentJWT, keys.PublicKey, time.Now().UTC()); ptErr == nil {
+			if sErr := enforceSessionIsolation(parentTok.SessionID); sErr != nil {
+				return renderPolicyDeny(stderr, "CONJOINER_SESSION_ISOLATION_DENIED", fmt.Sprintf("Session isolation check failed: %v", sErr), "conjoiner token issue --scope <scopes>", "Parent token bound to another session cannot be attenuated across CONJOINER_SESSION_ID boundaries.", "dpop", *asJSON, *showWhy)
+			}
 		}
 
 		broker, err := token.NewTokenBroker(token.BrokerConfig{
@@ -521,11 +671,11 @@ Run ` + "`conjoiner token <subcommand> --help`" + ` for detailed flags.`
 
 	case "verify":
 		verifyCmd := flag.NewFlagSet("token verify", flag.ContinueOnError)
-		tokFlag := verifyCmd.String("token", "", "Token JWT string to verify")
+		tokFlag := verifyCmd.String("token", "", "Token JWT string or '-' for stdin")
 		asJSON := verifyCmd.Bool("json", defaultJSONOutput(), "Emit structured JSON output/errors")
 		showWhy := verifyCmd.Bool("why", false, "Show deep explanation on error")
 
-		if code, ok := parseConjoinerFlags(verifyCmd, args[1:], stdout, stderr, "Usage: conjoiner token verify --token <jwt> [--json]", "CONJOINER_TOKEN_VERIFY_FLAGS", "conjoiner token verify --token <jwt>"); !ok {
+		if code, ok := parseConjoinerFlags(verifyCmd, args[1:], stdout, stderr, "Usage: conjoiner token verify --token <jwt|-> [--json]", "CONJOINER_TOKEN_VERIFY_FLAGS", "conjoiner token verify --token <jwt>"); !ok {
 			return code
 		}
 		if verifyCmd.NArg() > 0 {
@@ -535,15 +685,23 @@ Run ` + "`conjoiner token <subcommand> --help`" + ` for detailed flags.`
 			return renderUsageErr(stderr, "CONJOINER_TOKEN_MISSING_TOKEN", "--token is required", "conjoiner token verify --token <jwt>", *asJSON, *showWhy)
 		}
 
-		keys, err := getOrGenerateBrokerKeys()
+		tokInput, tErr := resolveValueOrStdin(*tokFlag, stdin, "--token")
+		if tErr != nil {
+			return renderUsageErr(stderr, "CONJOINER_TOKEN_MISSING_TOKEN", tErr.Error(), "conjoiner token verify --token <jwt>", *asJSON, *showWhy)
+		}
+
+		pubKey, err := resolveBrokerPublicKey()
 		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "Error: %v\n", err)
 			return ux.ExitGeneralErr
 		}
 
-		tok, err := token.ParseAndVerifyToken(extractTokenString(*tokFlag, "access_token"), keys.PublicKey, time.Now().UTC())
+		tok, err := token.ParseAndVerifyToken(extractTokenString(tokInput, "access_token"), pubKey, time.Now().UTC())
 		if err != nil {
 			return renderPolicyDeny(stderr, "CONJOINER_TOKEN_VERIFY_FAILED", fmt.Sprintf("Token verification failed: %v", err), "conjoiner token issue --scope <scopes>", "Tokens must carry a valid ML-DSA-87 broker signature and be unexpired and unrevoked.", "dpop", *asJSON, *showWhy)
+		}
+		if sErr := enforceTokenSessionIsolation(tok); sErr != nil {
+			return renderPolicyDeny(stderr, "CONJOINER_SESSION_ISOLATION_DENIED", fmt.Sprintf("Session isolation check failed: %v", sErr), "conjoiner token issue --scope <scopes>", "Tokens bound to another session cannot be presented across CONJOINER_SESSION_ID boundaries.", "dpop", *asJSON, *showWhy)
 		}
 
 		enc, _ := json.MarshalIndent(tok, "", "  ")
@@ -560,10 +718,11 @@ Run ` + "`conjoiner token <subcommand> --help`" + ` for detailed flags.`
 		jtiFlag := revokeCmd.String("jti", "", "JTI of the token to revoke")
 		reasonFlag := revokeCmd.String("reason", "manual CLI revocation", "Reason for token revocation")
 		ttlFlag := revokeCmd.Duration("ttl", 24*time.Hour, "Revocation retention window (default: 24h)")
+		allSessions := revokeCmd.Bool("all-sessions", false, "Apply revocation across all concurrent CONJOINER_SESSION_ID worktrees")
 		asJSON := revokeCmd.Bool("json", defaultJSONOutput(), "Emit structured JSON errors")
 		showWhy := revokeCmd.Bool("why", false, "Show deep explanation on error")
 
-		if code, ok := parseConjoinerFlags(revokeCmd, args[1:], stdout, stderr, "Usage: conjoiner token revoke --jti <id> [--reason <reason>] [--ttl 24h]", "CONJOINER_TOKEN_REVOKE_FLAGS", "conjoiner token revoke --jti <id>"); !ok {
+		if code, ok := parseConjoinerFlags(revokeCmd, args[1:], stdout, stderr, "Usage: conjoiner token revoke --jti <id> [--reason <reason>] [--ttl 24h] [--all-sessions]", "CONJOINER_TOKEN_REVOKE_FLAGS", "conjoiner token revoke --jti <id>"); !ok {
 			return code
 		}
 		if revokeCmd.NArg() > 0 {
@@ -575,6 +734,10 @@ Run ` + "`conjoiner token <subcommand> --help`" + ` for detailed flags.`
 
 		jti := strings.TrimSpace(*jtiFlag)
 		expiresAt := time.Now().UTC().Add(*ttlFlag)
+		scopedSession := resolveActiveSessionID()
+		if *allSessions {
+			scopedSession = ""
+		}
 
 		if err := token.DefaultRevocationStore.RevokeWithReason(jti, expiresAt, *reasonFlag); err != nil {
 			_, _ = fmt.Fprintf(stderr, "Error revoking token in memory: %v\n", err)
@@ -582,16 +745,19 @@ Run ` + "`conjoiner token <subcommand> --help`" + ` for detailed flags.`
 		}
 
 		if path := getRevocationsFilePath(); path != "" {
-			if err := token.PersistRevocationToFile(path, "jti:"+jti, expiresAt, *reasonFlag); err != nil {
-				_, _ = fmt.Fprintf(stderr, "Warning: failed persisting revocation to disk: %v\n", err)
+			if err := token.PersistScopedRevocationToFile(path, "jti:"+jti, scopedSession, expiresAt, *reasonFlag); err != nil {
+				_, _ = fmt.Fprintf(stderr, "Error persisting revocation to disk: %v\n", err)
+				return ux.ExitGeneralErr
 			}
 		}
 
 		output := map[string]any{
-			"status":     "revoked",
-			"jti":        jti,
-			"reason":     *reasonFlag,
-			"expires_at": expiresAt.Format(time.RFC3339),
+			"status":       "revoked",
+			"jti":          jti,
+			"reason":       *reasonFlag,
+			"session_id":   scopedSession,
+			"all_sessions": *allSessions,
+			"expires_at":   expiresAt.Format(time.RFC3339),
 		}
 		enc, _ := json.MarshalIndent(output, "", "  ")
 		_, _ = fmt.Fprintln(stdout, string(enc))
@@ -646,8 +812,8 @@ Subcommands:
 	}
 }
 
-func runGateCommand(args []string, stdout, stderr io.Writer) int {
-	const gateUsage = `Usage: conjoiner gate exec (--pass <agentpass> | --token <jwt> --dpop <proof>) --tool <tool> --action <action> [-- <args...>]
+func runGateCommand(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	const gateUsage = `Usage: conjoiner gate exec (--pass <agentpass|-> | --token <jwt|-> --dpop <proof>) --tool <tool> --action <action> [--dry-run] [--audit-log <path>] [--require-hardware-presence] [-- <args...>]
 
 Subcommands:
   exec  Execute an allowlisted tool through the deterministic policy gateway`
@@ -663,17 +829,20 @@ Subcommands:
 	switch args[0] {
 	case "exec":
 		execCmd := flag.NewFlagSet("gate exec", flag.ContinueOnError)
-		tokFlag := execCmd.String("token", "", "Task token JWT")
-		passFlag := execCmd.String("pass", "", "AgentPass JWT string or JSON (auto-mints 30s token & evaluates hardware gate)")
+		tokFlag := execCmd.String("token", "", "Task token JWT or '-' for stdin")
+		passFlag := execCmd.String("pass", "", "AgentPass JWT string, JSON, or '-' for stdin (auto-mints 30s token & evaluates hardware gate)")
 		dpopFlag := execCmd.String("dpop", "", "DPoP proof JWT")
 		toolFlag := execCmd.String("tool", "", "Tool name (e.g. echo, git)")
 		actionFlag := execCmd.String("action", "", "Tool action (e.g. print, status)")
 		resFlag := execCmd.String("resource", "", "Target resource")
 		manifestFlag := execCmd.String("workflow-manifest", "", "Path to workflow manifest JSON for scope attenuation")
+		dryRunFlag := execCmd.Bool("dry-run", false, "Validate policy, DPoP, and scope without executing the target command")
+		auditLogFlag := execCmd.String("audit-log", "", "Append structured execution audit entry (0600, symlink-safe)")
+		reqHardwareFlag := execCmd.Bool("require-hardware-presence", false, "Require Locksmith/hardware presence step-up before execution")
 		asJSON := execCmd.Bool("json", defaultJSONOutput(), "Emit structured JSON errors")
 		showWhy := execCmd.Bool("why", false, "Show deep explanation on error")
 
-		if code, ok := parseConjoinerFlags(execCmd, args[1:], stdout, stderr, "Usage: conjoiner gate exec (--pass <agentpass> | --token <jwt> --dpop <proof>) --tool <tool> --action <action> [--workflow-manifest <path>] [-- <args...>]", "CONJOINER_GATE_EXEC_FLAGS", "conjoiner gate exec --help"); !ok {
+		if code, ok := parseConjoinerFlags(execCmd, args[1:], stdout, stderr, "Usage: conjoiner gate exec (--pass <agentpass|-> | --token <jwt|-> --dpop <proof>) --tool <tool> --action <action> [--workflow-manifest <path>] [--dry-run] [--audit-log <path>] [--require-hardware-presence] [-- <args...>]", "CONJOINER_GATE_EXEC_FLAGS", "conjoiner gate exec --help"); !ok {
 			return code
 		}
 
@@ -683,19 +852,60 @@ Subcommands:
 			return renderUsageErr(stderr, "CONJOINER_GATE_MISSING_ARGS", "--tool, --action, and either --pass or (--token and --dpop) are required", "conjoiner gate exec --help", *asJSON, *showWhy)
 		}
 
-		keys, err := getOrGenerateBrokerKeys()
-		if err != nil {
-			_, _ = fmt.Fprintf(stderr, "Error: %v\n", err)
-			return ux.ExitGeneralErr
+		if *passFlag != "" && *tokFlag != "" && *passFlag == "-" && *tokFlag == "-" {
+			return renderUsageErr(stderr, "CONJOINER_GATE_STDIN_COLLISION", "cannot read both --pass and --token from stdin ('-')", "conjoiner gate exec --help", *asJSON, *showWhy)
+		}
+
+		passVal, pErr := resolveValueOrStdin(*passFlag, stdin, "--pass")
+		if pErr != nil {
+			return renderUsageErr(stderr, "CONJOINER_GATE_MISSING_ARGS", pErr.Error(), "conjoiner gate exec --help", *asJSON, *showWhy)
+		}
+		*passFlag = passVal
+
+		tokVal, tErr := resolveValueOrStdin(*tokFlag, stdin, "--token")
+		if tErr != nil {
+			return renderUsageErr(stderr, "CONJOINER_GATE_MISSING_ARGS", tErr.Error(), "conjoiner gate exec --help", *asJSON, *showWhy)
+		}
+		*tokFlag = tokVal
+
+		var brokerPubKey *mldsa.PublicKey
+		var brokerKeys *RootKeyStorage
+		if *passFlag != "" && *tokFlag == "" {
+			var kErr error
+			brokerKeys, kErr = getOrGenerateBrokerKeys()
+			if kErr != nil {
+				_, _ = fmt.Fprintf(stderr, "Error: %v\n", kErr)
+				return ux.ExitGeneralErr
+			}
+			brokerPubKey = brokerKeys.PublicKey
+		} else {
+			var kErr error
+			brokerPubKey, kErr = resolveBrokerPublicKey()
+			if kErr != nil {
+				_, _ = fmt.Fprintf(stderr, "Error: %v\n", kErr)
+				return ux.ExitGeneralErr
+			}
 		}
 
 		now := time.Now()
+		var workflowManifest *attenuation.WorkflowManifest
+		if *manifestFlag != "" {
+			var mErr error
+			workflowManifest, mErr = attenuation.LoadWorkflowManifest(*manifestFlag)
+			if mErr != nil {
+				_, _ = fmt.Fprintf(stderr, "Error loading workflow manifest: %v\n", mErr)
+				return ux.ExitGeneralErr
+			}
+		}
 
 		if *passFlag != "" && *tokFlag == "" {
 			passJWT := extractTokenString(*passFlag, "agentpass_token")
-			pass, err := agentpass.Verify(passJWT, keys.PublicKey, now)
+			pass, err := agentpass.Verify(passJWT, brokerPubKey, now)
 			if err != nil {
 				return renderPolicyDeny(stderr, "CONJOINER_AGENTPASS_INVALID", fmt.Sprintf("Error verifying AgentPass: %v", err), "conjoiner agentpass issue --scope <scopes>", "AgentPass signature or expiry check failed.", "dpop", *asJSON, *showWhy)
+			}
+			if sErr := enforceSessionIsolation(pass.SessionID); sErr != nil {
+				return renderPolicyDeny(stderr, "CONJOINER_SESSION_ISOLATION_DENIED", fmt.Sprintf("Session isolation check failed: %v", sErr), "conjoiner agentpass issue --scope <scopes>", "AgentPass bound to another session cannot cross CONJOINER_SESSION_ID boundaries.", "dpop", *asJSON, *showWhy)
 			}
 
 			// Pre-flight scope check: fail fast
@@ -708,6 +918,10 @@ Subcommands:
 			permActionOnly, _ := pass.Permits(*actionFlag)
 			if !permSpecific && !permGeneric && !permActionOnly {
 				return renderPolicyDeny(stderr, "CONJOINER_SCOPE_DENIED", fmt.Sprintf("Gateway Rejection: tool '%s' (action: '%s') is not permitted under AgentPass scope [%s]", *toolFlag, *actionFlag, strings.Join(pass.Scope, ", ")), "conjoiner explain scope --why", "Requested tool action is outside the AgentPass granted scopes.", "scope", *asJSON, *showWhy)
+			}
+
+			if *reqHardwareFlag {
+				pass.RequireHardware = true
 			}
 
 			// Hardware presence / biometric step-up check
@@ -736,7 +950,7 @@ Subcommands:
 				actionToMint = *actionFlag
 			}
 
-			_, signedTok, err := agentpass.MintToolToken(&mintPass, actionToMint, keys.PrivateKey, now)
+			_, signedTok, err := agentpass.MintToolToken(&mintPass, actionToMint, brokerKeys.PrivateKey, now)
 			if err != nil {
 				return renderPolicyDeny(stderr, "CONJOINER_MINT_TOKEN_DENIED", fmt.Sprintf("Error minting tool execution token: %v", err), "conjoiner explain scope --why", "Tool execution token could not be minted under current pass constraints.", "scope", *asJSON, *showWhy)
 			}
@@ -750,26 +964,30 @@ Subcommands:
 
 			*tokFlag = signedTok
 			*dpopFlag = proof
-		}
-
-		var workflowManifest *attenuation.WorkflowManifest
-		if *manifestFlag != "" {
-			var mErr error
-			workflowManifest, mErr = attenuation.LoadWorkflowManifest(*manifestFlag)
-			if mErr != nil {
-				_, _ = fmt.Fprintf(stderr, "Error loading workflow manifest: %v\n", mErr)
-				return ux.ExitGeneralErr
+		} else if *reqHardwareFlag {
+			gate := agentpass.NewHardwareGate()
+			toolAction := fmt.Sprintf("tool:exec:%s:%s", *toolFlag, *actionFlag)
+			if err := gate.CheckAndAuthorize(context.Background(), &agentpass.AgentPass{
+				SessionID:       resolveActiveSessionID(),
+				RequireHardware: true,
+			}, toolAction); err != nil {
+				return renderPolicyDeny(stderr, "CONJOINER_HARDWARE_GATE_DENIED", fmt.Sprintf("Hardware gate authorization failed: %v", err), "conjoiner explain dpop --why", "Hardware presence authorization was denied or unavailable.", "dpop", *asJSON, *showWhy)
 			}
 		}
 
-		safeExec := gateway.NewSafeLocalExecutor(map[string]string{
-			"echo": "/bin/echo",
-			"git":  "/usr/bin/git",
-		}, 10*time.Second)
+		var execImpl gateway.ToolExecutor
+		if *dryRunFlag {
+			execImpl = &dryRunToolExecutor{}
+		} else {
+			execImpl = gateway.NewSafeLocalExecutor(map[string]string{
+				"echo": "/bin/echo",
+				"git":  "/usr/bin/git",
+			}, 10*time.Second)
+		}
 
 		gw, err := gateway.NewGateway(gateway.GatewayConfig{
-			BrokerPubKey:     keys.PublicKey,
-			Executor:         safeExec,
+			BrokerPubKey:     brokerPubKey,
+			Executor:         execImpl,
 			RevocationStore:  token.DefaultRevocationStore,
 			WorkflowManifest: workflowManifest,
 		})
@@ -778,9 +996,19 @@ Subcommands:
 			return ux.ExitGeneralErr
 		}
 
+		var parsedTok *token.TaskToken
+		if rawTokStr := extractTokenString(*tokFlag, "access_token"); rawTokStr != "" {
+			if pt, pErr := token.ParseAndVerifyToken(rawTokStr, brokerPubKey, now.UTC()); pErr == nil {
+				if sErr := enforceTokenSessionIsolation(pt); sErr != nil {
+					return renderPolicyDeny(stderr, "CONJOINER_SESSION_ISOLATION_DENIED", fmt.Sprintf("Gateway Rejection: %v", sErr), "conjoiner token issue --scope <scopes>", "Tokens bound to another session cannot cross CONJOINER_SESSION_ID boundaries.", "dpop", *asJSON, *showWhy)
+				}
+				parsedTok = pt
+			}
+		}
+
 		ctx := context.Background()
 		resp, err := gw.Execute(ctx, gateway.ToolInvocationRequest{
-			Token:            *tokFlag,
+			Token:            extractTokenString(*tokFlag, "access_token"),
 			DPoPProof:        *dpopFlag,
 			ToolName:         *toolFlag,
 			Action:           *actionFlag,
@@ -789,9 +1017,53 @@ Subcommands:
 			WorkflowManifest: workflowManifest,
 		})
 		if err != nil {
+			if aErr := appendGateAuditLog(*auditLogFlag, map[string]any{
+				"status":  "denied",
+				"dry_run": *dryRunFlag,
+				"tool":    *toolFlag,
+				"action":  *actionFlag,
+				"error":   err.Error(),
+			}); aErr != nil {
+				_, _ = fmt.Fprintf(stderr, "Error writing --audit-log: %v\n", aErr)
+				return ux.ExitGeneralErr
+			}
 			return renderPolicyDeny(stderr, "CONJOINER_GATEWAY_REJECTED", fmt.Sprintf("Gateway Rejection: %v", err), "conjoiner explain scope --why", "Execution blocked by deterministic DPoP, scope, revocation, or path confinement policy.", "scope", *asJSON, *showWhy)
 		}
 
+		if *dryRunFlag {
+			dryPayload := map[string]any{
+				"status":                    "dry_run",
+				"dry_run":                   true,
+				"allowed":                   true,
+				"execution_id":              resp.ExecutionID,
+				"tool":                      *toolFlag,
+				"action":                    *actionFlag,
+				"resource":                  *resFlag,
+				"require_hardware_presence": *reqHardwareFlag,
+			}
+			if parsedTok != nil {
+				dryPayload["subject"] = parsedTok.Subject
+				dryPayload["scope"] = parsedTok.Scope
+			}
+			if aErr := appendGateAuditLog(*auditLogFlag, dryPayload); aErr != nil {
+				_, _ = fmt.Fprintf(stderr, "Error writing --audit-log: %v\n", aErr)
+				return ux.ExitGeneralErr
+			}
+			enc, _ := json.MarshalIndent(dryPayload, "", "  ")
+			_, _ = fmt.Fprintln(stdout, string(enc))
+			return ux.ExitOK
+		}
+
+		if aErr := appendGateAuditLog(*auditLogFlag, map[string]any{
+			"status":       "executed",
+			"execution_id": resp.ExecutionID,
+			"tool":         *toolFlag,
+			"action":       *actionFlag,
+			"resource":     *resFlag,
+		}); aErr != nil {
+			_, _ = fmt.Fprintf(stderr, "Error writing --audit-log: %v\n", aErr)
+			return ux.ExitGeneralErr
+		}
 		enc, _ := json.MarshalIndent(resp, "", "  ")
 		_, _ = fmt.Fprintln(stdout, string(enc))
 		return ux.ExitOK
@@ -799,6 +1071,47 @@ Subcommands:
 	default:
 		return renderUsageErr(stderr, "CONJOINER_GATE_UNKNOWN_SUBCOMMAND", fmt.Sprintf("unknown gate subcommand %q", args[0]), "conjoiner gate --help", resolveJSONFlag(args, defaultJSONOutput()), resolveBoolFlag(args, "why"))
 	}
+}
+
+func appendGateAuditLog(path string, entry map[string]any) error {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return nil
+	}
+	cleaned := filepath.Clean(trimmed)
+	dir := filepath.Dir(cleaned)
+	base := filepath.Base(cleaned)
+	dirInfo, err := os.Lstat(dir)
+	if err != nil {
+		return fmt.Errorf("failed stating audit-log directory %s: %w", dir, err)
+	}
+	if dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
+		return fmt.Errorf("refusing symlinked or non-directory audit-log directory %s", dir)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return fmt.Errorf("failed confining audit-log directory %s: %w", dir, err)
+	}
+	defer func() { _ = root.Close() }()
+	if lfi, err := root.Lstat(base); err == nil {
+		if lfi.Mode()&os.ModeSymlink != 0 || !lfi.Mode().IsRegular() {
+			return fmt.Errorf("refusing symlinked or non-regular audit-log file %s", cleaned)
+		}
+	}
+	entry["timestamp"] = time.Now().UTC().Format(time.RFC3339)
+	data, err := json.Marshal(entry)
+	if err != nil {
+		return err
+	}
+	f, err := root.OpenFile(base, os.O_CREATE|os.O_APPEND|os.O_WRONLY|openNoFollowFlag, 0600)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	if _, err := f.Write(append(data, '\n')); err != nil {
+		return err
+	}
+	return f.Sync()
 }
 
 func splitScopes(raw string) []string {
@@ -840,11 +1153,12 @@ Subcommands:
 func runMandateCompile(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("conjoiner mandate compile", flag.ContinueOnError)
 	aiFlag := fs.Bool("ai", false, "Use local sovereign AI inference to compile instructions into scopes")
-	ceilingFlag := fs.String("ceiling", "", "Comma-separated ceiling scopes bounding compiled output")
+	ceilingFlag := fs.String("ceiling", "", "Comma-separated ceiling scopes bounding compiled output (required with --ai)")
+	allowUnbounded := fs.Bool("allow-unbounded-ceiling", false, "Opt-out to permit mandate compile --ai without --ceiling (emits stderr WARN; blocked under CONJOINER_STRICT_MODE=1)")
 	jsonFlag := fs.Bool("json", defaultJSONOutput(), "Output compiled capability scopes as JSON")
 	showWhy := fs.Bool("why", false, "Show deep explanation on error")
 
-	if code, ok := parseConjoinerFlags(fs, args, stdout, stderr, "Usage: conjoiner mandate compile [--ai] [--ceiling <scopes>] [--json] <instruction>", "CONJOINER_MANDATE_FLAGS", "conjoiner mandate compile \"read ./src\""); !ok {
+	if code, ok := parseConjoinerFlags(fs, args, stdout, stderr, "Usage: conjoiner mandate compile [--ai --ceiling <scopes>] [--allow-unbounded-ceiling] [--json] <instruction>", "CONJOINER_MANDATE_FLAGS", "conjoiner mandate compile --ceiling \"fs:read:./src\" \"read ./src\""); !ok {
 		return code
 	}
 
@@ -853,6 +1167,15 @@ func runMandateCompile(args []string, stdout, stderr io.Writer) int {
 		return renderUsageErr(stderr, "CONJOINER_MANDATE_MISSING_INSTRUCTION", "missing natural language policy instruction", "conjoiner mandate compile \"read ./src\"", *jsonFlag, *showWhy)
 	}
 	instruction := strings.Join(rest, " ")
+
+	if *aiFlag && strings.TrimSpace(*ceilingFlag) == "" {
+		if isConjoinerStrictMode() || !*allowUnbounded {
+			return renderUsageErr(stderr, "CONJOINER_MANDATE_CEILING_REQUIRED",
+				"--ceiling <scopes> is required by default with `mandate compile --ai` (pass --allow-unbounded-ceiling unless CONJOINER_STRICT_MODE=1)",
+				"conjoiner mandate compile --ai --ceiling \"fs:read:./src\" \"read ./src\"", *jsonFlag, *showWhy)
+		}
+		_, _ = fmt.Fprintln(stderr, "WARN: --allow-unbounded-ceiling active on `mandate compile --ai`; AI scope output is unattenuated")
+	}
 
 	var (
 		res *mandate.Result
@@ -947,8 +1270,8 @@ func runMCPShimCommand(args []string, stdin io.Reader, stdout, stderr io.Writer)
 	// so least-privilege public-key-only verification is never shadowed by $HOME/.conjoiner/broker.mldsa87.key.
 	if (tokStr != "" || strings.TrimSpace(os.Getenv("CONJOINER_TOKEN")) != "") &&
 		strings.TrimSpace(os.Getenv("CONJOINER_BROKER_PUBKEY")) == "" {
-		if keys, kErr := getOrGenerateBrokerKeys(); kErr == nil {
-			brokerPubKey = keys.PublicKey
+		if pubKey, kErr := resolveBrokerPublicKey(); kErr == nil {
+			brokerPubKey = pubKey
 		}
 	}
 
@@ -957,6 +1280,7 @@ func runMCPShimCommand(args []string, stdin io.Reader, stdout, stderr io.Writer)
 		TargetArgs:              targetArgs[1:],
 		AllowedScopes:           allowedScopes,
 		Token:                   tokStr,
+		SessionID:               resolveActiveSessionID(),
 		BrokerPubKey:            brokerPubKey,
 		ScrubSecrets:            *scrubSecretsFlag && !*noRedactFlag,
 		RequireHardwarePresence: *requirePresenceFlag,
@@ -1096,14 +1420,14 @@ func extractTokenString(input, key string) string {
 	return trimmed
 }
 
-func runAgentPassCommand(args []string, stdout, stderr io.Writer) int {
+func runAgentPassCommand(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	const apUsage = `Usage: conjoiner agentpass <issue|attenuate|verify|mint-token|exec> [flags]
 
 Subcommands:
   issue       --scope <scopes> [--supervisor <name>] [--ttl 1h] [--json]
-  attenuate   --parent <jwt|json> --requested-scope <scopes> [--ttl 30m] [--json]
-  verify      --pass <jwt|json>
-  mint-token  --pass <jwt|json> --action <tool:action>
+  attenuate   --parent <jwt|json|-> --requested-scope <scopes> [--ttl 30m] [--json]
+  verify      --pass <jwt|json|->
+  mint-token  --pass <jwt|json|-> --action <tool:action> [--dry-run] [-q|--raw]
   exec        Execute a tool under an AgentPass (alias for gate exec)
 
 Run ` + "`conjoiner agentpass <subcommand> --help`" + ` for detailed flags.`
@@ -1117,7 +1441,7 @@ Run ` + "`conjoiner agentpass <subcommand> --help`" + ` for detailed flags.`
 	}
 
 	if args[0] == "exec" {
-		return runGateCommand(append([]string{"exec"}, args[1:]...), stdout, stderr)
+		return runGateCommand(append([]string{"exec"}, args[1:]...), stdin, stdout, stderr)
 	}
 
 	now := time.Now()
@@ -1175,6 +1499,7 @@ Run ` + "`conjoiner agentpass <subcommand> --help`" + ` for detailed flags.`
 		opts := agentpass.IssueOptions{
 			AgentID:         *agentFlag,
 			HumanSupervisor: supervisor,
+			SessionID:       resolveActiveSessionID(),
 			Scope:           splitScopes(*scopeFlag),
 			WorktreePath:    *worktreeFlag,
 			DPoPThumbprint:  dpopThumb,
@@ -1217,7 +1542,7 @@ Run ` + "`conjoiner agentpass <subcommand> --help`" + ` for detailed flags.`
 
 	case "attenuate":
 		attenuateCmd := flag.NewFlagSet("agentpass attenuate", flag.ContinueOnError)
-		parentFlag := attenuateCmd.String("parent", "", "Parent AgentPass JWT or JSON containing agentpass_token")
+		parentFlag := attenuateCmd.String("parent", "", "Parent AgentPass JWT, JSON, or '-' for stdin")
 		reqScopeFlag := attenuateCmd.String("requested-scope", "", "Attenuated subset scopes (comma-separated)")
 		childAgentFlag := attenuateCmd.String("child-agent", "", "Child subagent ID (default: generated)")
 		dpopFlag := attenuateCmd.String("dpop-thumbprint", "", "Child DPoP thumbprint")
@@ -1225,7 +1550,7 @@ Run ` + "`conjoiner agentpass <subcommand> --help`" + ` for detailed flags.`
 		jsonFlag := attenuateCmd.Bool("json", defaultJSONOutput(), "Output detailed JSON metadata")
 		showWhy := attenuateCmd.Bool("why", false, "Show deep explanation on error")
 
-		if code, ok := parseConjoinerFlags(attenuateCmd, args[1:], stdout, stderr, "Usage: conjoiner agentpass attenuate --parent <jwt|json> --requested-scope <scopes> [--ttl 30m] [--json]", "CONJOINER_AGENTPASS_ATTENUATE_FLAGS", "conjoiner agentpass attenuate --parent <jwt> --requested-scope <scopes>"); !ok {
+		if code, ok := parseConjoinerFlags(attenuateCmd, args[1:], stdout, stderr, "Usage: conjoiner agentpass attenuate --parent <jwt|json|-> --requested-scope <scopes> [--ttl 30m] [--json]", "CONJOINER_AGENTPASS_ATTENUATE_FLAGS", "conjoiner agentpass attenuate --parent <jwt> --requested-scope <scopes>"); !ok {
 			return code
 		}
 		if attenuateCmd.NArg() > 0 {
@@ -1235,16 +1560,24 @@ Run ` + "`conjoiner agentpass <subcommand> --help`" + ` for detailed flags.`
 			return renderUsageErr(stderr, "CONJOINER_AGENTPASS_ATTENUATE_MISSING_ARGS", "--parent and --requested-scope are required", "conjoiner agentpass attenuate --parent <jwt> --requested-scope <scopes>", *jsonFlag, *showWhy)
 		}
 
+		parentVal, pErr := resolveValueOrStdin(*parentFlag, stdin, "--parent")
+		if pErr != nil {
+			return renderUsageErr(stderr, "CONJOINER_AGENTPASS_ATTENUATE_MISSING_ARGS", pErr.Error(), "conjoiner agentpass attenuate --parent <jwt> --requested-scope <scopes>", *jsonFlag, *showWhy)
+		}
+
 		keys, err := getOrGenerateBrokerKeys()
 		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "Error acquiring broker keys: %v\n", err)
 			return ux.ExitGeneralErr
 		}
 
-		parentJWT := extractTokenString(*parentFlag, "agentpass_token")
+		parentJWT := extractTokenString(parentVal, "agentpass_token")
 		parentPass, err := agentpass.Verify(parentJWT, keys.PublicKey, now)
 		if err != nil {
 			return renderPolicyDeny(stderr, "CONJOINER_AGENTPASS_INVALID", fmt.Sprintf("Error verifying parent AgentPass: %v", err), "conjoiner agentpass issue --scope <scopes>", "Parent AgentPass signature or expiry verification failed.", "dpop", *jsonFlag, *showWhy)
+		}
+		if sErr := enforceSessionIsolation(parentPass.SessionID); sErr != nil {
+			return renderPolicyDeny(stderr, "CONJOINER_SESSION_ISOLATION_DENIED", fmt.Sprintf("Session isolation check failed: %v", sErr), "conjoiner agentpass issue --scope <scopes>", "Parent AgentPass bound to another session cannot be attenuated across CONJOINER_SESSION_ID boundaries.", "dpop", *jsonFlag, *showWhy)
 		}
 
 		dpopThumb := *dpopFlag
@@ -1299,11 +1632,11 @@ Run ` + "`conjoiner agentpass <subcommand> --help`" + ` for detailed flags.`
 
 	case "verify":
 		verifyCmd := flag.NewFlagSet("agentpass verify", flag.ContinueOnError)
-		passFlag := verifyCmd.String("pass", "", "AgentPass JWT string or JSON")
+		passFlag := verifyCmd.String("pass", "", "AgentPass JWT string, JSON, or '-' for stdin")
 		asJSON := verifyCmd.Bool("json", defaultJSONOutput(), "Emit structured JSON errors")
 		showWhy := verifyCmd.Bool("why", false, "Show deep explanation on error")
 
-		if code, ok := parseConjoinerFlags(verifyCmd, args[1:], stdout, stderr, "Usage: conjoiner agentpass verify --pass <jwt|json>", "CONJOINER_AGENTPASS_VERIFY_FLAGS", "conjoiner agentpass verify --pass <jwt>"); !ok {
+		if code, ok := parseConjoinerFlags(verifyCmd, args[1:], stdout, stderr, "Usage: conjoiner agentpass verify --pass <jwt|json|->", "CONJOINER_AGENTPASS_VERIFY_FLAGS", "conjoiner agentpass verify --pass <jwt>"); !ok {
 			return code
 		}
 		if verifyCmd.NArg() > 0 {
@@ -1313,16 +1646,24 @@ Run ` + "`conjoiner agentpass <subcommand> --help`" + ` for detailed flags.`
 			return renderUsageErr(stderr, "CONJOINER_AGENTPASS_MISSING_PASS", "--pass is required", "conjoiner agentpass verify --pass <jwt>", *asJSON, *showWhy)
 		}
 
-		keys, err := getOrGenerateBrokerKeys()
+		passVal, pErr := resolveValueOrStdin(*passFlag, stdin, "--pass")
+		if pErr != nil {
+			return renderUsageErr(stderr, "CONJOINER_AGENTPASS_MISSING_PASS", pErr.Error(), "conjoiner agentpass verify --pass <jwt>", *asJSON, *showWhy)
+		}
+
+		pubKey, err := resolveBrokerPublicKey()
 		if err != nil {
-			_, _ = fmt.Fprintf(stderr, "Error acquiring broker keys: %v\n", err)
+			_, _ = fmt.Fprintf(stderr, "Error acquiring broker public key: %v\n", err)
 			return ux.ExitGeneralErr
 		}
 
-		passJWT := extractTokenString(*passFlag, "agentpass_token")
-		pass, err := agentpass.Verify(passJWT, keys.PublicKey, now)
+		passJWT := extractTokenString(passVal, "agentpass_token")
+		pass, err := agentpass.Verify(passJWT, pubKey, now)
 		if err != nil {
 			return renderPolicyDeny(stderr, "CONJOINER_AGENTPASS_VERIFY_FAILED", fmt.Sprintf("Verification failed: %v", err), "conjoiner agentpass issue --scope <scopes>", "AgentPass failed cryptographic signature or expiration checks.", "dpop", *asJSON, *showWhy)
+		}
+		if sErr := enforceSessionIsolation(pass.SessionID); sErr != nil {
+			return renderPolicyDeny(stderr, "CONJOINER_SESSION_ISOLATION_DENIED", fmt.Sprintf("Session isolation check failed: %v", sErr), "conjoiner agentpass issue --scope <scopes>", "AgentPass bound to another session cannot cross CONJOINER_SESSION_ID boundaries.", "dpop", *asJSON, *showWhy)
 		}
 
 		enc, _ := json.MarshalIndent(pass, "", "  ")
@@ -1331,12 +1672,15 @@ Run ` + "`conjoiner agentpass <subcommand> --help`" + ` for detailed flags.`
 
 	case "mint-token":
 		mintCmd := flag.NewFlagSet("agentpass mint-token", flag.ContinueOnError)
-		passFlag := mintCmd.String("pass", "", "AgentPass JWT string or JSON")
+		passFlag := mintCmd.String("pass", "", "AgentPass JWT string, JSON, or '-' for stdin")
 		actionFlag := mintCmd.String("action", "", "Tool action scope (e.g. 'git:commit', 'tool:exec:cat')")
-		asJSON := mintCmd.Bool("json", defaultJSONOutput(), "Emit structured JSON errors")
+		dryRunFlag := mintCmd.Bool("dry-run", false, "Check AgentPass scope and hardware gate without minting a token")
+		rawFlag := mintCmd.Bool("raw", false, "Print bare signed task token string only")
+		mintCmd.BoolVar(rawFlag, "q", false, "Alias for --raw")
+		asJSON := mintCmd.Bool("json", defaultJSONOutput(), "Emit structured JSON output/errors")
 		showWhy := mintCmd.Bool("why", false, "Show deep explanation on error")
 
-		if code, ok := parseConjoinerFlags(mintCmd, args[1:], stdout, stderr, "Usage: conjoiner agentpass mint-token --pass <jwt|json> --action <tool:action>", "CONJOINER_AGENTPASS_MINT_FLAGS", "conjoiner agentpass mint-token --pass <jwt> --action <tool:action>"); !ok {
+		if code, ok := parseConjoinerFlags(mintCmd, args[1:], stdout, stderr, "Usage: conjoiner agentpass mint-token --pass <jwt|json|-> --action <tool:action> [--dry-run] [-q|--raw]", "CONJOINER_AGENTPASS_MINT_FLAGS", "conjoiner agentpass mint-token --pass <jwt> --action <tool:action>"); !ok {
 			return code
 		}
 		if mintCmd.NArg() > 0 {
@@ -1346,16 +1690,24 @@ Run ` + "`conjoiner agentpass <subcommand> --help`" + ` for detailed flags.`
 			return renderUsageErr(stderr, "CONJOINER_AGENTPASS_MINT_MISSING_ARGS", "--pass and --action are required", "conjoiner agentpass mint-token --pass <jwt> --action <tool:action>", *asJSON, *showWhy)
 		}
 
-		keys, err := getOrGenerateBrokerKeys()
+		passVal, pErr := resolveValueOrStdin(*passFlag, stdin, "--pass")
+		if pErr != nil {
+			return renderUsageErr(stderr, "CONJOINER_AGENTPASS_MINT_MISSING_ARGS", pErr.Error(), "conjoiner agentpass mint-token --pass <jwt> --action <tool:action>", *asJSON, *showWhy)
+		}
+
+		pubKey, err := resolveBrokerPublicKey()
 		if err != nil {
-			_, _ = fmt.Fprintf(stderr, "Error acquiring broker keys: %v\n", err)
+			_, _ = fmt.Fprintf(stderr, "Error acquiring broker public key: %v\n", err)
 			return ux.ExitGeneralErr
 		}
 
-		passJWT := extractTokenString(*passFlag, "agentpass_token")
-		pass, err := agentpass.Verify(passJWT, keys.PublicKey, now)
+		passJWT := extractTokenString(passVal, "agentpass_token")
+		pass, err := agentpass.Verify(passJWT, pubKey, now)
 		if err != nil {
 			return renderPolicyDeny(stderr, "CONJOINER_AGENTPASS_INVALID", fmt.Sprintf("Error verifying AgentPass: %v", err), "conjoiner agentpass issue --scope <scopes>", "AgentPass failed cryptographic verification.", "dpop", *asJSON, *showWhy)
+		}
+		if sErr := enforceSessionIsolation(pass.SessionID); sErr != nil {
+			return renderPolicyDeny(stderr, "CONJOINER_SESSION_ISOLATION_DENIED", fmt.Sprintf("Session isolation check failed: %v", sErr), "conjoiner agentpass issue --scope <scopes>", "AgentPass bound to another session cannot cross CONJOINER_SESSION_ID boundaries.", "dpop", *asJSON, *showWhy)
 		}
 
 		// Pre-flight scope check: fail fast before prompting for hardware biometrics
@@ -1374,9 +1726,33 @@ Run ` + "`conjoiner agentpass <subcommand> --help`" + ` for detailed flags.`
 			return renderPolicyDeny(stderr, "CONJOINER_HARDWARE_GATE_DENIED", fmt.Sprintf("Hardware gate authorization failed: %v", err), "conjoiner explain dpop --why", "Hardware presence authorization was denied.", "dpop", *asJSON, *showWhy)
 		}
 
+		if *dryRunFlag {
+			dryOut := map[string]any{
+				"status":    "dry_run",
+				"dry_run":   true,
+				"permitted": true,
+				"action":    *actionFlag,
+				"pass_id":   pass.PassID,
+				"agent_id":  pass.AgentID,
+			}
+			enc, _ := json.MarshalIndent(dryOut, "", "  ")
+			_, _ = fmt.Fprintln(stdout, string(enc))
+			return ux.ExitOK
+		}
+
+		keys, err := getOrGenerateBrokerKeys()
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "Error acquiring broker keys: %v\n", err)
+			return ux.ExitGeneralErr
+		}
 		tok, signedTok, err := agentpass.MintToolToken(pass, *actionFlag, keys.PrivateKey, now)
 		if err != nil {
 			return renderPolicyDeny(stderr, "CONJOINER_MINT_TOKEN_DENIED", fmt.Sprintf("Error minting tool token: %v", err), "conjoiner explain scope --why", "Failed minting attenuated tool token.", "scope", *asJSON, *showWhy)
+		}
+
+		if *rawFlag {
+			_, _ = fmt.Fprintln(stdout, signedTok)
+			return ux.ExitOK
 		}
 
 		output := map[string]any{
