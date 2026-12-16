@@ -1,0 +1,17 @@
+controls:
+  - match: HardwareGate.CheckAndAuthorize
+    badge: auth_rbac
+  - match: enforceSessionIsolation
+    badge: auth_session
+  - match: enforceTokenSessionIsolation
+    badge: auth_session
+  - match: CheckSafeIP
+    badge: ssrf_guard
+  - match: NewStrictPathValidator
+    badge: input_validation
+  - match: RegistryAuditor.AuditManifest
+    badge: input_validation
+  - match: epvp.decodePolicyObject
+    badge: input_validation
+  - match: epvp.checkUnknownAndRequired
+    badge: input_validation
