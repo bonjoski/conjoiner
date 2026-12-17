@@ -100,10 +100,39 @@ conjoiner token attenuate --parent "$TOKEN_JSON" --requested-scope "fs:write:/et
 conjoiner mandate compile --ai --ceiling "fs:read:./src" "read source files in ./src"
 ```
 
-### 5. Canonical MCP Transport Shim (`conjoiner mcp shim`)
-Enforce fail-closed `TokenScope ∩ FlagScope` intersection (`CONJOINER_TOKEN` ∩ `--scope`), secret scrubbing, and `UB-MCP-v1` errors (`exit 10`):
+### 5. Canonical MCP Transport Shim & Subagent Attenuation (`conjoiner mcp shim`)
+Enforce fail-closed `TokenScope ∩ FlagScope` intersection (`CONJOINER_TOKEN` ∩ `--scope`), outbound secret scrubbing, and `UB-MCP-v1` structured denials (`exit 10`):
 ```bash
-conjoiner mcp shim --scope "tool:exec:git" --token "$TOKEN_JSON" -- npx -y @modelcontextprotocol/server-filesystem ./src
+# 1. Mint a parent token and monotonically attenuate it for a subagent (30s TTL)
+PARENT_JSON=$(conjoiner token issue --scope "tool:exec:read_file,tool:exec:list_dir,tool:exec:write_file" --ttl 30s)
+CHILD_JSON=$(echo "$PARENT_JSON" | conjoiner token attenuate --parent - --requested-scope "tool:exec:read_file,tool:exec:list_dir" --ttl 30s)
+
+# 2. Optional: generate an ephemeral ML-DSA-87 DPoP keypair for proof-of-possession calls
+DPOP_KEY_JSON=$(conjoiner dpop keygen --json)
+
+# 3. Proxy an MCP server with fail-closed TokenScope ∩ FlagScope attenuation
+conjoiner mcp shim --scope "tool:exec:read_file" --token "$CHILD_JSON" -- npx -y @modelcontextprotocol/server-filesystem ./src
+```
+
+#### IDE & Subagent Broker Opt-In (`fabrial init --mcp --conjoiner-wrap`)
+Wire your IDE MCP servers through `mcp-conjoiner-proxy` (installed alongside `conjoiner` via Homebrew):
+```bash
+fabrial init --mcp --conjoiner-wrap --apply
+```
+> **Fail-Closed Auth Requirement:** `mcp-conjoiner-proxy` refuses to start without explicit authorization (`CONJOINER_MCP_SHIM_AUTH_DENIED`, exit `10`). Always supply `--scope` (or `CONJOINER_SCOPES`) and/or an active `CONJOINER_TOKEN` (from `conjoiner token issue` / `conjoiner token attenuate`) in the wrapped server entry, plus `CONJOINER_SESSION_ID` for worktree isolation:
+```json
+{
+  "mcpServers": {
+    "filesystem-attenuated": {
+      "command": "mcp-conjoiner-proxy",
+      "args": ["--scope", "tool:exec:read_file,tool:exec:list_dir", "--", "npx", "-y", "@modelcontextprotocol/server-filesystem", "./src"],
+      "env": {
+        "CONJOINER_TOKEN": "<attenuated-task-token-jwt-or-json>",
+        "CONJOINER_SESSION_ID": "subagent-worktree-01"
+      }
+    }
+  }
+}
 ```
 
 ### 6. Sovereign AgentPass (Accountable Human-Supervised Agent Sessions)
@@ -156,7 +185,7 @@ Every primary developer use case is backed by dedicated, copy-pasteable recipes 
 | **MCP Repo-Confinement & Shim** | Run fail-closed MCP STDIO shim (`TokenScope ∩ FlagScope`) and audit manifests:<br/>`conjoiner mcp shim --scope "tool:exec:git" --token "$TOKEN_JSON" -- <cmd>` | `pkg/containment` |
 | **In-App AI Blast-Radius Middleware** | Embed deterministic HTTP/MCP adapters (`WrapHTTPHandler`, `WrapMCPToolCall`), strict JSON decoding & 1-flip read-only kill-switches outside the LLM loop (`pkg/aiboundary`):<br/>`go test -race ./pkg/aiboundary/...` | [Guide](docs/use-cases/02-in-app-ai-blast-radius-middleware.md) |
 | **UB-CLI-v2 Concept Explainers** | Progressive-disclosure local architecture explainers (`dpop`, `scope`, `blast-radius`, `kill-switch`, `mcp`):<br/>`conjoiner explain blast-radius --why` | [Guide](docs/use-cases/02-in-app-ai-blast-radius-middleware.md) |
-| **MCP Shim `UB-MCP-v1` Errors & `BLPR-v1` SIR Lineage** | Proxy MCP servers with `FABRIAL_SESSION_ID` + `CONJOINER_SIR_ID` lineage propagation (linking `SignedIntentReceipt.ReceiptID` into downstream `BLPR-v1` `parent_receipts` / `claims`) and `ub-mcp-v1-error.schema.json` `CallToolResult` structured errors (`exit_code: 10`) on DPoP, scope, path containment, or taint denials:<br/>`go test -race ./pkg/mcp/...` | `pkg/mcp` |
+| **MCP Shim `UB-MCP-v1` Errors & `BLPR-v1` SIR Lineage** | Proxy MCP servers via `conjoiner mcp shim` / `mcp-conjoiner-proxy` with `TokenScope ∩ FlagScope` attenuation, `FABRIAL_SESSION_ID` + `CONJOINER_SIR_ID` lineage propagation, and `ub-mcp-v1-error.schema.json` `CallToolResult` structured errors (`exit_code: 10`) on DPoP, scope, path containment, or taint denials:<br/>`conjoiner mcp shim --scope "tool:exec:read_file" --token "$CHILD_JSON" -- <cmd>` | [Guide](docs/use-cases/04-ub-mcp-v1-sir-lineage.md) |
 
 ### Securing Model Context Protocol (MCP) Tool Calls with Inode Confinement
 
