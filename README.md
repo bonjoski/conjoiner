@@ -130,6 +130,7 @@ conjoiner mcp shim --scope "tool:exec:read_file" --schema-pins ~/.conjoiner/mcp-
 # 4. Verify OAuth discovery & dynamic return URLs against pinned issuer, redirects, and RFC 1918/loopback/CGNAT/IMDS SSRF
 conjoiner mcp oauth-check --pinned-issuer "https://auth.bonjo.dev" --discover --return-url "https://app.bonjo.dev/oauth/callback" --allowed-return-hosts "app.bonjo.dev"
 ```
+> **Loopback HTTP/SSE MCP Guard (`pkg/mcp`):** `LoopbackHTTPGuard` / `HTTPTransportServer` enforce exact loopback `Host` header pinning (`127.0.0.1:<port>`, `[::1]:<port>`, `localhost:<port>`), reject non-allowlisted `Origin` headers, strip any wildcard `Access-Control-Allow-Origin: *`, and fail closed (`403 Forbidden`) on unauthenticated Dynamic Client Registration (`POST /register`). If a client receives `403` (`CONJOINER_MCP_HOST_DENIED`, `CONJOINER_MCP_ORIGIN_DENIED`, or `CONJOINER_MCP_DCR_DISABLED`), connect directly to the bound loopback address without cross-origin browser headers or unauthenticated `/register` calls.
 
 #### IDE & Subagent Broker Opt-In (`fabrial init --mcp --conjoiner-wrap`)
 Wire your IDE MCP servers through `mcp-conjoiner-proxy` (installed alongside `conjoiner` via Homebrew):
