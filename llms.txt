@@ -14,7 +14,7 @@
 - `conjoiner agentpass <issue|attenuate|verify|mint-token|exec>` (supports stdin `-` for `--parent`/`--pass`, `--dry-run` & `-q`/`--raw` on `mint-token`).
 - `conjoiner dpop keygen`: Generate an ephemeral FIPS 204 ML-DSA-87 DPoP keypair.
 - `conjoiner gate exec` (alias `conjoiner run`): Execute allowlisted tools through the gateway (`--dry-run`, `--audit-log`, `--require-hardware-presence`).
-- `conjoiner mcp shim [flags] -- <target-command>` / `conjoiner mcp audit --manifest <path>`: Canonical STDIO MCP shim (`TokenScope ∩ FlagScope`) and manifest SSRF auditor.
+- `conjoiner mcp <shim|pin|oauth-check|audit>`: Canonical STDIO MCP shim (`TokenScope ∩ FlagScope`, `--schema-pins`), canonical JCS SHA-512 `tools/list` schema pinning, fail-closed OAuth discovery/return-URL SSRF gatekeeper, and manifest SSRF auditor.
 - `conjoiner mandate compile [--ai --ceiling <scopes>] [--allow-unbounded-ceiling] <instruction>`: Compiles policies with mandatory `--ceiling` on `--ai` (refused without `--ceiling` when `CONJOINER_STRICT_MODE=1`).
 - `conjoiner ledger verify --file <wal-path> [--pubkey <b64|file>] [--json]`: Verifies SHA-512 hash chains and ML-DSA-87 signatures on intent WAL files (`exit 10` on tampering).
 - `conjoiner doctor [--json] [--fix]` & `conjoiner status [--why] [--json] [--all-sessions]`: Checks/repairs `CONJOINER_RUNTIME_DIR` (`0700`/`0600`), broker keys, and session-scoped revocations.

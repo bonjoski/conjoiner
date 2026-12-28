@@ -437,7 +437,7 @@ Core Execution & Identity:
   dpop       Manage ephemeral FIPS 204 ML-DSA-87 DPoP keypairs (keygen)
 
 MCP, Mandate & Ledger Security:
-  mcp        MCP transport shim & manifest auditing (shim, audit)
+  mcp        MCP transport shim, schema pinning, OAuth SSRF check & manifest auditing (shim, pin, oauth-check, audit)
   mandate    Compile natural language security mandates into bounded capability scopes (compile --ceiling ...)
   ledger     Verify SHA-512 hash-chained ML-DSA-87 WAL intent ledgers (verify)
   policy     Inspect or validate PPMS/EPVP policy manifests (manifest, validate)
@@ -1226,6 +1226,9 @@ func runMCPShimCommand(args []string, stdin io.Reader, stdout, stderr io.Writer)
 	manifestFlag := shimCmd.String("workflow-manifest", "", "Path to workflow manifest JSON for scope attenuation")
 	enforceManifestFlag := shimCmd.Bool("enforce-workflow-manifest", false, "Fail closed if workflow manifest is missing")
 	auditLogFlag := shimCmd.String("audit-log", "", "Path to append-only audit log file")
+	schemaPinsFlag := shimCmd.String("schema-pins", "", "Path to canonical JCS SHA-512 MCP tool pin manifest (or set CONJOINER_MCP_PINS_FILE)")
+	serverIDFlag := shimCmd.String("server-id", "", "Logical MCP server ID for schema pin lookup (or set CONJOINER_MCP_SERVER_ID)")
+	enforcePinsFlag := shimCmd.Bool("enforce-schema-pins", false, "Fail closed if MCP schema pin manifest is missing")
 	targetCmdFlag := shimCmd.String("target-command", "", "Target command to execute (alternative to -- <command>)")
 	_ = shimCmd.Bool("stdin", false, "Read JSON-RPC from standard input")
 	asJSON := shimCmd.Bool("json", defaultJSONOutput(), "Emit structured JSON errors")
@@ -1290,13 +1293,16 @@ func runMCPShimCommand(args []string, stdin io.Reader, stdout, stderr io.Writer)
 		WorkflowManifestPath:    *manifestFlag,
 		EnforceWorkflowManifest: *enforceManifestFlag,
 		AuditLogPath:            *auditLogFlag,
+		SchemaPinsPath:          *schemaPinsFlag,
+		ServerID:                *serverIDFlag,
+		EnforceSchemaPins:       *enforcePinsFlag,
 		RevocationStore:         token.DefaultRevocationStore,
 	}
 
 	shim, err := mcp.NewTransportShim(cfg)
 	if err != nil {
-		if errors.Is(err, mcp.ErrMissingAuthorization) || errors.Is(err, mcp.ErrInvalidShimToken) || errors.Is(err, attenuation.ErrManifestRequired) {
-			return renderPolicyDeny(stderr, "CONJOINER_MCP_SHIM_AUTH_DENIED", fmt.Sprintf("Failed to initialize MCP shim: %v", err), "conjoiner explain mcp --why", "MCP shim enforces fail-closed TokenScope ∩ FlagScope attenuation and requires valid authorization.", "mcp", *asJSON, *showWhy)
+		if errors.Is(err, mcp.ErrMissingAuthorization) || errors.Is(err, mcp.ErrInvalidShimToken) || errors.Is(err, attenuation.ErrManifestRequired) || errors.Is(err, mcp.ErrInvalidPinConfig) {
+			return renderPolicyDeny(stderr, "CONJOINER_MCP_SHIM_AUTH_DENIED", fmt.Sprintf("Failed to initialize MCP shim: %v", err), "conjoiner explain mcp --why", "MCP shim enforces fail-closed TokenScope ∩ FlagScope attenuation, valid authorization, and optional schema-hash pins.", "mcp", *asJSON, *showWhy)
 		}
 		_, _ = fmt.Fprintf(stderr, "Failed to initialize MCP shim: %v\n", err)
 		return ux.ExitGeneralErr
@@ -1311,16 +1317,18 @@ func runMCPShimCommand(args []string, stdin io.Reader, stdout, stderr io.Writer)
 }
 
 func runMCPCommand(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
-	const mcpUsage = `Usage: conjoiner mcp <shim|audit> [flags]
+	const mcpUsage = `Usage: conjoiner mcp <shim|audit|pin|oauth-check> [flags]
 
 Subcommands:
-  shim   Transparent MCP STDIO transport shim & DPoP tool gateway
-  audit  Audit MCP registry manifests for SSRF or poisoned upstreams
+  shim         Transparent MCP STDIO transport shim & DPoP tool gateway
+  audit        Audit MCP registry manifests for SSRF or poisoned upstreams
+  pin          Compute, store, or verify canonical JCS SHA-512 MCP tool schema pins
+  oauth-check  Verify pinned OAuth issuer discovery and return URLs against SSRF
 
 Run ` + "`conjoiner mcp <subcommand> --help`" + ` for detailed flags.`
 
 	if len(args) < 1 {
-		return renderUsageErr(stderr, "CONJOINER_MCP_SUBCOMMAND", "mcp subcommand is required (shim, audit)", "conjoiner mcp --help", defaultJSONOutput(), false)
+		return renderUsageErr(stderr, "CONJOINER_MCP_SUBCOMMAND", "mcp subcommand is required (shim, audit, pin, oauth-check)", "conjoiner mcp --help", defaultJSONOutput(), false)
 	}
 	if isHelpArg(args[0]) {
 		_, _ = fmt.Fprintln(stdout, mcpUsage)
@@ -1402,6 +1410,10 @@ Run ` + "`conjoiner mcp <subcommand> --help`" + ` for detailed flags.`
 		return ux.ExitOK
 	case "shim":
 		return runMCPShimCommand(args[1:], stdin, stdout, stderr)
+	case "pin":
+		return runMCPPinCommand(args[1:], stdin, stdout, stderr)
+	case "oauth-check":
+		return runMCPOAuthCheckCommand(args[1:], stdout, stderr)
 	default:
 		return renderUsageErr(stderr, "CONJOINER_MCP_UNKNOWN_SUBCOMMAND", fmt.Sprintf("unknown mcp subcommand %q", args[0]), "conjoiner mcp --help", resolveJSONFlag(args, defaultJSONOutput()), resolveBoolFlag(args, "why"))
 	}

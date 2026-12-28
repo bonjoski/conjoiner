@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -143,6 +144,10 @@ type Config struct {
 	UBMCPv1Errors           bool
 	CanaryManifestPath      string
 	ArgusSocketPath         string
+	SchemaPinStore          *PinStore
+	SchemaPinsPath          string
+	ServerID                string
+	EnforceSchemaPins       bool
 }
 
 // TransportShim coordinates bidirectional streaming JSON-RPC inspection.
@@ -168,6 +173,7 @@ type TransportShim struct {
 	ubMCPv1Errors         bool
 	lastSIRID             string
 	pendingSIRID          map[string]string
+	pinStore              *PinStore
 	pendingMu             sync.Mutex
 	pending               map[string]string // maps request ID string to method name
 }
@@ -383,6 +389,41 @@ func NewTransportShim(cfg Config) (*TransportShim, error) {
 		canaryGuard = loadedGuard
 	}
 
+	serverID := strings.TrimSpace(cfg.ServerID)
+	if serverID == "" {
+		serverID = strings.TrimSpace(os.Getenv("CONJOINER_MCP_SERVER_ID"))
+	}
+
+	pinStore := cfg.SchemaPinStore
+	if pinStore == nil {
+		pinsPath := strings.TrimSpace(cfg.SchemaPinsPath)
+		if pinsPath == "" {
+			pinsPath = strings.TrimSpace(os.Getenv("CONJOINER_MCP_PINS_FILE"))
+		}
+		if pinsPath != "" {
+			loadedPins, err := LoadPinStore(pinsPath, serverID)
+			if err != nil && serverID == "" {
+				// Fallback to TargetCommand basename only when manifest spans multiple servers.
+				fallbackID := filepath.Base(strings.TrimSpace(cfg.TargetCommand))
+				if fallbackID != "" {
+					if retryPins, retryErr := LoadPinStore(pinsPath, fallbackID); retryErr == nil {
+						loadedPins, err = retryPins, nil
+					}
+				}
+			}
+			if err != nil {
+				return nil, fmt.Errorf("failed loading MCP schema pins: %w", err)
+			}
+			pinStore = loadedPins
+		}
+	}
+	if cfg.EnforceSchemaPins && pinStore == nil {
+		return nil, fmt.Errorf("%w: schema pin store required when EnforceSchemaPins is enabled", ErrInvalidPinConfig)
+	}
+	if pinStore != nil {
+		ubMCPv1 = true
+	}
+
 	return &TransportShim{
 		cfg:                   cfg,
 		scopeSet:              scopeSet,
@@ -404,6 +445,7 @@ func NewTransportShim(cfg Config) (*TransportShim, error) {
 		dpopMaxSkew:           dpopSkew,
 		ubMCPv1Errors:         ubMCPv1,
 		pendingSIRID:          make(map[string]string),
+		pinStore:              pinStore,
 		pending:               make(map[string]string),
 	}, nil
 }
@@ -1391,7 +1433,25 @@ func (s *TransportShim) processInboundLine(line []byte, clientOut io.Writer) ([]
 			return nil, false
 		}
 
-		// 3. Allowed tool call: record SignedIntentReceipt (ALLOW) and propagate FABRIAL_SESSION_ID + CONJOINER_SIR_ID
+		// 3. Verify tool is pinned when SchemaPinStore is active (prevent bypassing tools/list pinning)
+		if s.pinStore != nil && !s.pinStore.HasPin(params.Name) {
+			sirID := s.recordSIR(activeSessionID, params.Name, callDPoP, params.Arguments, ledger.VerdictDenyDrift, "unpinned MCP tool call")
+			safeTool := sanitizeSafeToolLabel(params.Name)
+			s.writeToolDenial(clientOut, msg.ID, ErrCodePolicyViolation,
+				fmt.Sprintf("Conjoiner policy blocked unpinned MCP tool call: %s", safeTool),
+				UBMCPv1Error{
+					Code:           "CONJOINER_MCP_SCHEMA_PIN_DENIED",
+					ExitCode:       ExitCodePolicyDeny,
+					Retryable:      false,
+					Summary:        fmt.Sprintf("Paused tool '%s': tool has no pinned canonical SHA-512 schema hash.", safeTool),
+					RemediationCmd: "conjoiner mcp pin --manifest <tools.json> --server-id " + sanitizeSafeToolLabel(s.pinStore.ServerID()),
+					Why:            "MCP schema pinning blocks unpinned tools and post-approval tool-schema drift fail-closed.",
+					ReceiptID:      sirID,
+				})
+			return nil, false
+		}
+
+		// 4. Allowed tool call: record SignedIntentReceipt (ALLOW) and propagate FABRIAL_SESSION_ID + CONJOINER_SIR_ID
 		sirID := s.recordSIR(activeSessionID, params.Name, callDPoP, params.Arguments, ledger.VerdictAllow, "")
 		if idStr != "" && sirID != "" {
 			s.pendingMu.Lock()
@@ -1447,14 +1507,48 @@ func (s *TransportShim) pipeServerToClient(r io.Reader, clientOut io.Writer) err
 
 // handleOutboundLine filters tool listings and scrubs credentials from responses.
 func (s *TransportShim) handleOutboundLine(line []byte) []byte {
+	trimmed := bytes.TrimSpace(line)
+	if len(trimmed) > 0 && trimmed[0] == '[' {
+		errMsg := NewErrorResponseWithData(nil, ErrCodeInvalidRequest,
+			"Conjoiner policy rejected JSON-RPC batch response array: single-response framing required",
+			map[string]any{
+				"code":      "CONJOINER_MCP_SCHEMA_PIN_DENIED",
+				"exit_code": ExitCodePolicyDeny,
+			})
+		if b, mErr := json.Marshal(errMsg); mErr == nil {
+			return b
+		}
+	}
 	var msg JSONRPCMessage
-	if err := json.Unmarshal(line, &msg); err != nil {
+	if err := json.Unmarshal(trimmed, &msg); err != nil {
+		if s.pinStore != nil {
+			errMsg := NewErrorResponseWithData(nil, ErrCodeParseError,
+				"Conjoiner policy rejected unparseable MCP response under schema pinning",
+				map[string]any{
+					"code":      "CONJOINER_MCP_SCHEMA_PIN_DENIED",
+					"exit_code": ExitCodePolicyDeny,
+				})
+			if b, mErr := json.Marshal(errMsg); mErr == nil {
+				return b
+			}
+		}
 		if s.cfg.ScrubSecrets && s.sanitizer != nil {
 			if scrubbed, modified := s.sanitizer.ScrubSecrets(line); modified {
 				return scrubbed
 			}
 		}
 		return line
+	}
+	if hasDuplicateJSONKeys(trimmed) {
+		errMsg := NewErrorResponseWithData(msg.ID, ErrCodeInvalidRequest,
+			"Conjoiner policy rejected JSON-RPC response with duplicate object keys",
+			map[string]any{
+				"code":      "CONJOINER_MCP_SCHEMA_PIN_DENIED",
+				"exit_code": ExitCodePolicyDeny,
+			})
+		if b, mErr := json.Marshal(errMsg); mErr == nil {
+			return b
+		}
 	}
 
 	idStr := string(msg.ID)
@@ -1479,14 +1573,45 @@ func (s *TransportShim) handleOutboundLine(line []byte) []byte {
 	}
 	sessID := s.resolveSessionID()
 
-	// 1. If response to tools/list, filter out unauthorized tools
+	// 1. If response to tools/list, verify pinned canonical JCS SHA-512 hashes (when configured) and filter unauthorized tools
 	if method == "tools/list" && len(msg.Result) > 0 {
+		var rawList struct {
+			Tools []json.RawMessage `json:"tools"`
+		}
 		var toolResult ToolListResult
-		if err := json.Unmarshal(msg.Result, &toolResult); err == nil {
+		rawErr := json.Unmarshal(msg.Result, &rawList)
+		toolErr := json.Unmarshal(msg.Result, &toolResult)
+		if s.pinStore != nil && (rawErr != nil || toolErr != nil || len(rawList.Tools) != len(toolResult.Tools) || hasDuplicateJSONKeys(msg.Result)) {
+			_ = s.recordSIR(sessID, "tools/list", "", nil, ledger.VerdictDenyDrift, "malformed tools/list payload under schema pinning")
+			errMsg := NewErrorResponseWithData(msg.ID, ErrCodePolicyViolation, "Conjoiner policy blocked malformed tools/list response under schema pinning", map[string]any{
+				"code":      "CONJOINER_MCP_SCHEMA_PIN_DENIED",
+				"exit_code": ExitCodePolicyDeny,
+			})
+			if b, mErr := json.Marshal(errMsg); mErr == nil {
+				return b
+			}
+		}
+		if rawErr == nil && toolErr == nil {
 			filtered := make([]ToolDef, 0, len(toolResult.Tools))
-			for _, t := range toolResult.Tools {
+			for i, t := range toolResult.Tools {
 				tScope, err := attenuation.ParseScope(fmt.Sprintf("tool:exec:%s", t.Name))
 				if err == nil && s.scopeSet.Contains(tScope) {
+					if s.pinStore != nil && i < len(rawList.Tools) {
+						if pinErr := s.pinStore.VerifyToolEntry(rawList.Tools[i]); pinErr != nil {
+							_ = s.recordSIR(sessID, t.Name, "", nil, ledger.VerdictDenyDrift, pinErr.Error())
+							safeTool := sanitizeSafeToolLabel(t.Name)
+							errMsg := NewErrorResponseWithData(msg.ID, ErrCodePolicyViolation,
+								fmt.Sprintf("Conjoiner policy blocked drifted or unpinned MCP tool %q: %s", safeTool, sanitizeUBText(pinErr.Error())),
+								map[string]any{
+									"code":      "CONJOINER_MCP_SCHEMA_PIN_DENIED",
+									"exit_code": ExitCodePolicyDeny,
+									"tool":      safeTool,
+								})
+							if b, mErr := json.Marshal(errMsg); mErr == nil {
+								return b
+							}
+						}
+					}
 					filtered = append(filtered, t)
 				}
 			}

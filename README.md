@@ -22,6 +22,7 @@
 - **Ephemeral Lifespans (NIST Tenet #3):** Strict default 30-second TTL (configurable up to 60-second policy ceiling).
 - **Cryptographic Scope Attenuation (NIST Tenet #4):** Enforces `ChildScope = ParentScope ∩ RequestedScope` via monotonic delegation chains. Denies any superset permission expansion.
 - **Deterministic Policy Gateway (NIST Tenet #8):** Separates probabilistic prompt reasoning from tool execution. The agent never receives downstream credentials; Conjoiner evaluates deterministic AST/allowlists and executes tools atomically.
+- **MCP Schema-Hash & OAuth Issuer Pinning (`conjoiner mcp pin` / `oauth-check`):** Pin canonical JCS (`RFC 8785` + `NFKC`) `SHA-512` hashes of `tools/list` definitions and `https://` OAuth issuers, failing closed (`exit 10`) on schema drift, HTTP redirects (`ErrUseLastResponse`), or RFC 1918/loopback/CGNAT/IMDS SSRF.
 
 ---
 
@@ -61,7 +62,7 @@ Deterministic Policy Gateway
 │   ├── gateway/            # Deterministic policy gateway & SafeLocalExecutor
 │   ├── ledger/             # Hash-chained (SHA-512) & ML-DSA-87 signed WAL intent receipts
 │   ├── mandate/            # Deterministic & ceiling-bounded AI mandate compiler
-│   ├── mcp/                # Transparent STDIO MCP shim (`conjoiner mcp shim`) & SSRF registry auditor
+│   ├── mcp/                # Transparent STDIO MCP shim (`conjoiner mcp shim`), JCS SHA-512 schema pinning & OAuth SSRF gatekeeper
 │   ├── token/              # RFC 8693 Token Exchange, RFC 9449 ML-DSA-87 DPoP, replay & scoped revocation
 │   └── ux/                 # UB-CLI-v2 Fix-Forward error renderer & ANSI/shell sanitizer
 ├── go.mod
@@ -112,6 +113,22 @@ DPOP_KEY_JSON=$(conjoiner dpop keygen --json)
 
 # 3. Proxy an MCP server with fail-closed TokenScope ∩ FlagScope attenuation
 conjoiner mcp shim --scope "tool:exec:read_file" --token "$CHILD_JSON" -- npx -y @modelcontextprotocol/server-filesystem ./src
+```
+
+#### MCP Schema-Hash Pinning & OAuth Discovery SSRF Gatekeeper
+Defend against post-approval MCP tool schema rug-pulls (`tools/list` drift) and untrusted OAuth discovery/return-URL SSRF:
+```bash
+# 1. Compute & atomically pin canonical JCS (NFKC + sorted keys) SHA-512 hashes (mode 0600)
+conjoiner mcp pin --manifest ./tools-list.json --server-id fs-local --oauth-issuer "https://auth.bonjo.dev" --out ~/.conjoiner/mcp-pins.json
+
+# 2. Verify a tools/list payload offline against pinned hashes (exits 10 on drift/smuggling)
+conjoiner mcp pin --verify --manifest ./tools-list.json --pins ~/.conjoiner/mcp-pins.json --server-id fs-local
+
+# 3. Enforce schema-hash pins live inside `conjoiner mcp shim`
+conjoiner mcp shim --scope "tool:exec:read_file" --schema-pins ~/.conjoiner/mcp-pins.json --server-id fs-local -- npx -y @modelcontextprotocol/server-filesystem ./src
+
+# 4. Verify OAuth discovery & dynamic return URLs against pinned issuer, redirects, and RFC 1918/loopback/CGNAT/IMDS SSRF
+conjoiner mcp oauth-check --pinned-issuer "https://auth.bonjo.dev" --discover --return-url "https://app.bonjo.dev/oauth/callback" --allowed-return-hosts "app.bonjo.dev"
 ```
 
 #### IDE & Subagent Broker Opt-In (`fabrial init --mcp --conjoiner-wrap`)
@@ -183,6 +200,7 @@ Every primary developer use case is backed by dedicated, copy-pasteable recipes 
 | **Path-Restricted Attenuation** | Monotonically restrict subagent write capabilities to a subfolder:<br/>`conjoiner token attenuate --parent "$PARENT" --requested-scope "fs:read:./src/components"` | [Guide](docs/use-cases/02-path-restricted-attenuation.md) |
 | **Cryptographic Intent Ledger** | Verify an immutable SHA-512 hash-chained ML-DSA-87 WAL offline (`exit 10` on tampering):<br/>`conjoiner ledger verify --file ~/.conjoiner/sessions/default.wal --json` | [Guide](docs/use-cases/03-cryptographic-intent-ledger.md) |
 | **MCP Repo-Confinement & Shim** | Run fail-closed MCP STDIO shim (`TokenScope ∩ FlagScope`) and audit manifests:<br/>`conjoiner mcp shim --scope "tool:exec:git" --token "$TOKEN_JSON" -- <cmd>` | `pkg/containment` |
+| **MCP Schema Pinning & OAuth SSRF Guard** | Pin canonical JCS `SHA-512` `tools/list` hashes and block OAuth discovery redirects / RFC 1918 / IMDS (`exit 10`):<br/>`conjoiner mcp pin --manifest ./tools.json --server-id fs-local --out ~/.conjoiner/mcp-pins.json` | `pkg/mcp` / `pkg/mcp/guard` |
 | **In-App AI Blast-Radius Middleware** | Embed deterministic HTTP/MCP adapters (`WrapHTTPHandler`, `WrapMCPToolCall`), strict JSON decoding & 1-flip read-only kill-switches outside the LLM loop (`pkg/aiboundary`):<br/>`go test -race ./pkg/aiboundary/...` | [Guide](docs/use-cases/02-in-app-ai-blast-radius-middleware.md) |
 | **UB-CLI-v2 Concept Explainers** | Progressive-disclosure local architecture explainers (`dpop`, `scope`, `blast-radius`, `kill-switch`, `mcp`):<br/>`conjoiner explain blast-radius --why` | [Guide](docs/use-cases/02-in-app-ai-blast-radius-middleware.md) |
 | **MCP Shim `UB-MCP-v1` Errors & `BLPR-v1` SIR Lineage** | Proxy MCP servers via `conjoiner mcp shim` / `mcp-conjoiner-proxy` with `TokenScope ∩ FlagScope` attenuation, `FABRIAL_SESSION_ID` + `CONJOINER_SIR_ID` lineage propagation, and `ub-mcp-v1-error.schema.json` `CallToolResult` structured errors (`exit_code: 10`) on DPoP, scope, path containment, or taint denials:<br/>`conjoiner mcp shim --scope "tool:exec:read_file" --token "$CHILD_JSON" -- <cmd>` | [Guide](docs/use-cases/04-ub-mcp-v1-sir-lineage.md) |
