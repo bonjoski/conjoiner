@@ -107,8 +107,6 @@ echo "$TOKEN_JSON" | ./bin/conjoiner token attenuate --parent - --requested-scop
 
 ---
 
-## 8. Strict Commit & Signing Invariants
+## 8. Commit, Signing & Audit Invariants
 
-1. **Explicit Prior Approval:** NEVER execute `git commit` without explicitly presenting the diff, Coppermind lens verdict, and test results to the user for approval.
-2. **Cryptographic Signing:** Every commit must be cryptographically signed (`git commit -S` using GPG key `7BB5B44244E586B0`). Never pass `--no-gpg-sign`.
-3. **Branch Isolation:** Never merge directly into `main` without explicit user sign-off.
+Follow universal pre-commit audit, commit-approval, GPG signing, `Coppermind-Lenses:` trailer, and Tempered SemVer rules in `~/.gemini/GEMINI.md`.
