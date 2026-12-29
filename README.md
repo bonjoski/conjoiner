@@ -258,3 +258,5 @@ conjoiner policy manifest
 # Validate an EPVP v1 policy envelope via stdin (exits 0 if valid, 1 if invalid)
 echo '{"protocol_version":"1.0","tool":"conjoiner","policy":{"dpop_required":true,"monotonic_attenuation":true,"max_token_ttl_seconds":30}}' | conjoiner policy validate --stdin
 ```
+
+Set `BONJOSKI_POLICY_CONJOINER` to enforce an EPVP policy block fail-closed at startup across all operational subcommands (exit `10` with redacted UB-CLI-v2 JSON on invalid or oversized `>64 KiB` policies, enforcing `max_token_ttl_seconds`, `max_delegation_depth`, and `allowed_mcp_tools` on `mcp shim`; `help`, `version`, `doctor`, and `policy manifest|validate` remain exempt).

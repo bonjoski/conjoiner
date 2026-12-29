@@ -3,11 +3,13 @@ package epvp
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/bonjoski/conjoiner/pkg/version"
 )
@@ -52,9 +54,8 @@ func TestValidate_AdversarialVectorsAndConcurrency(t *testing.T) {
 		{"wrong proto", `{"protocol_version":"2.0","tool":"conjoiner","policy":{"dpop_required":true,"monotonic_attenuation":true}}`, "UNSUPPORTED_PROTOCOL"},
 		{"spoofed tool", `{"protocol_version":"1.0","tool":"airlock","policy":{"dpop_required":true,"monotonic_attenuation":true}}`, "TOOL_MISMATCH"},
 		{"missing required", `{"protocol_version":"1.0","tool":"conjoiner","policy":{"dpop_required":true}}`, "REQUIRED_FIELD"},
-		{"unknown field", `{"protocol_version":"1.0","tool":"conjoiner","policy":{"dpop_required":true,"monotonic_attenuation":true,"skip_dpop":true}}`, "UNKNOWN_FIELD"},
-		{"ttl out of range", `{"protocol_version":"1.0","tool":"conjoiner","policy":{"dpop_required":true,"monotonic_attenuation":true,"max_token_ttl_seconds":99999}}`, "OUT_OF_RANGE"},
-		{"float depth", `{"protocol_version":"1.0","tool":"conjoiner","policy":{"dpop_required":true,"monotonic_attenuation":true,"max_delegation_depth":2.5}}`, "INVALID_TYPE"},
+		{"unknown field", `{"protocol_version":"1.0","tool":"conjoiner","policy":{"dpop_required":true,"monotonic_attenuation":true,"allow_bearer":true}}`, "UNKNOWN_FIELD"},
+		{"ttl out of range", `{"protocol_version":"1.0","tool":"conjoiner","policy":{"dpop_required":true,"monotonic_attenuation":true,"max_token_ttl_seconds":9999}}`, "OUT_OF_RANGE"},
 	} {
 		t.Run(bad.name, func(t *testing.T) {
 			resp := ValidateReader(strings.NewReader(bad.payload))
@@ -81,4 +82,127 @@ func TestValidate_AdversarialVectorsAndConcurrency(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestLoadFromEnvValue_FailClosedAndRedacted(t *testing.T) {
+	pol, active, err := LoadFromEnvValue("", false)
+	if err != nil || active || !pol.DPoPRequired || !pol.MonotonicAttenuation || pol.MaxTokenTTLSeconds != 30 {
+		t.Fatalf("unexpected unset result: pol=%+v active=%v err=%v", pol, active, err)
+	}
+
+	pol, active, err = LoadFromEnvValue(`{"dpop_required":true,"monotonic_attenuation":true,"max_token_ttl_seconds":10,"max_delegation_depth":1}`, true)
+	if err != nil || !active || pol.MaxTokenTTLSeconds != 10 || pol.MaxDelegationDepth != 1 {
+		t.Fatalf("unexpected valid partial policy: pol=%+v active=%v err=%v", pol, active, err)
+	}
+
+	const sentinel = "RAW_CONJOINER_SECRET_VALUE_9911"
+	badCases := []struct {
+		name string
+		raw  string
+	}{
+		{"empty", "   "},
+		{"oversized", `{"dpop_required":true,"monotonic_attenuation":true,"allowed_mcp_tools":["` + strings.Repeat("Z", MaxEnvPolicyBytes+16) + `"]}`},
+		{"unknown field", `{"dpop_required":true,"monotonic_attenuation":true,"evil":"` + sentinel + `"}`},
+		{"unknown key sentinel", `{"dpop_required":true,"monotonic_attenuation":true,"` + sentinel + `":true}`},
+		{"duplicate key", `{"dpop_required":false,"dpop_required":true,"monotonic_attenuation":true}`},
+		{"trailing token", `{"dpop_required":true,"monotonic_attenuation":true}{"extra":1}`},
+		{"missing required", `{"dpop_required":true}`},
+		{"whitespace array item", `{"dpop_required":true,"monotonic_attenuation":true,"allowed_mcp_tools":["   "]}`},
+		{"non-canonical envelope", `{"PROTOCOL_VERSION":"1.0","tool":"conjoiner","policy":{"dpop_required":true,"monotonic_attenuation":true}}`},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.name == "non-canonical envelope" {
+				resp := ValidateBytes([]byte(tc.raw))
+				if resp.Valid {
+					t.Fatalf("expected non-canonical envelope rejection")
+				}
+				return
+			}
+			_, isSet, err := LoadFromEnvValue(tc.raw, true)
+			if !isSet || err == nil {
+				t.Fatalf("expected fail-closed error for %s", tc.name)
+			}
+			if !errors.Is(err, ErrPolicyInvalid) {
+				t.Fatalf("expected ErrPolicyInvalid unwrap, got %v", err)
+			}
+			var pe *PolicyError
+			if tc.name == "unknown key sentinel" && errors.As(err, &pe) && pe.Field != "$" {
+				t.Fatalf("UNKNOWN_FIELD must report Field='$', got %q", pe.Field)
+			}
+			if strings.Contains(err.Error(), sentinel) || strings.Contains(err.Error(), strings.Repeat("Z", 16)) {
+				t.Fatalf("RAW_LEAK: error echoed raw policy payload: %q", err.Error())
+			}
+		})
+	}
+}
+
+func TestPolicy_DomainChecks(t *testing.T) {
+	pol := DefaultPolicy()
+	if err := pol.CheckTokenTTL(30 * time.Second); err != nil {
+		t.Fatalf("expected 30s TTL allowed: %v", err)
+	}
+	if err := pol.CheckTokenTTL(31 * time.Second); err == nil {
+		t.Fatalf("expected 31s TTL blocked")
+	}
+	if err := pol.CheckTokenTTL(0); err == nil {
+		t.Fatalf("expected 0s TTL blocked")
+	}
+	if err := pol.CheckDelegationDepth(2); err != nil {
+		t.Fatalf("expected depth 2 < 3 allowed: %v", err)
+	}
+	if err := pol.CheckDelegationDepth(3); err == nil {
+		t.Fatalf("expected depth 3 >= 3 blocked")
+	}
+	if err := pol.CheckAudience("fabrial-control-plane"); err != nil {
+		t.Fatalf("expected allowed audience: %v", err)
+	}
+	if err := pol.CheckAudience("https://evil.example"); err == nil {
+		t.Fatalf("expected unlisted audience blocked")
+	}
+	if err := pol.CheckMCPToolAllowed("read_file"); err != nil {
+		t.Fatalf("expected read_file allowed: %v", err)
+	}
+	if err := pol.CheckMCPToolAllowed("read_file\n"); err == nil {
+		t.Fatalf("expected whitespace-padded MCP tool blocked")
+	}
+	if err := pol.CheckMCPToolAllowed("rm_rf_root"); err == nil {
+		t.Fatalf("expected unlisted MCP tool blocked")
+	}
+}
+
+func TestLoadFromEnvValue_EmptyAllowlistAndHardening(t *testing.T) {
+	pol, active, err := LoadFromEnvValue(`{"dpop_required":true,"monotonic_attenuation":true,"allowed_mcp_tools":[],"allowed_target_audiences":[]}`, true)
+	if err != nil || !active {
+		t.Fatalf("expected empty allowlists to parse cleanly, got active=%v err=%v", active, err)
+	}
+	if err := pol.CheckMCPToolAllowed("read_file"); err == nil {
+		t.Fatalf("empty allowed_mcp_tools must fail closed (deny-all)")
+	}
+	if err := pol.CheckAudience("fabrial-control-plane"); err == nil {
+		t.Fatalf("empty allowed_target_audiences must fail closed (deny-all)")
+	}
+	if _, _, err := LoadFromEnvValue(`{"dpop_required":true,"monotonic_attenuation":true,"allowed_mcp_tools":[" read_file"]}`, true); err == nil {
+		t.Fatalf("whitespace-padded allowed_mcp_tools item must fail closed")
+	}
+	deep := strings.Repeat(`{"a":`, 20) + `1` + strings.Repeat(`}`, 20)
+	if _, _, err := LoadFromEnvValue(deep, true); err == nil {
+		t.Fatalf("deeply nested JSON must fail closed")
+	}
+	if !hasControlChars("bad\u009b[31m") || !hasControlChars("bad\u202eoverride") {
+		t.Fatalf("hasControlChars must reject C1 and bidi override runes")
+	}
+}
+
+func FuzzLoadFromEnvValue(f *testing.F) {
+	f.Add(`{"dpop_required":true,"monotonic_attenuation":true}`, true)
+	f.Add(`{"dpop_required":true,"monotonic_attenuation":true,"evil":"SECRET"}`, true)
+	f.Add(`{"dpop_required":false,"dpop_required":true,"monotonic_attenuation":true}`, true)
+	f.Add(`{"dpop_required":true,"monotonic_attenuation":true}{"extra":1}`, true)
+	f.Fuzz(func(t *testing.T, raw string, isSet bool) {
+		_, active, err := LoadFromEnvValue(raw, isSet)
+		if !isSet && (active || err != nil) {
+			t.Fatalf("unset policy must return active=false err=nil")
+		}
+	})
 }

@@ -20,6 +20,7 @@ import (
 
 	"github.com/bonjoski/conjoiner/pkg/agentpass"
 	"github.com/bonjoski/conjoiner/pkg/attenuation"
+	"github.com/bonjoski/conjoiner/pkg/epvp"
 	"github.com/bonjoski/conjoiner/pkg/gateway"
 	"github.com/bonjoski/conjoiner/pkg/mandate"
 	"github.com/bonjoski/conjoiner/pkg/mcp"
@@ -306,9 +307,73 @@ func initRevocations() error {
 	return nil
 }
 
+func isPolicyExemptCommand(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	cmd := args[0]
+	var sub string
+	if len(args) > 1 {
+		sub = args[1]
+	}
+	switch cmd {
+	case "help", "-h", "-help", "--help", "version", "-v", "-version", "--version", "doctor":
+		return true
+	case "policy":
+		return sub == "manifest" || sub == "validate" || sub == "help" || sub == "-h" || sub == "-help" || sub == "--help"
+	}
+	if len(args) == 2 && (sub == "-h" || sub == "-help" || sub == "--help") {
+		switch cmd {
+		case "token", "agentpass", "pass", "dpop", "gate", "run", "exec", "mandate", "ledger", "mcp", "mcp-shim", "mcp-proxy", "status", "explain", "completion":
+			return true
+		}
+	}
+	return false
+}
+
+func renderInvalidPolicyError(args []string, stderr io.Writer, pErr error) int {
+	field := "$"
+	var pe *epvp.PolicyError
+	if errors.As(pErr, &pe) && pe.Field != "" {
+		field = pe.Field
+	}
+	ffe := &ux.FixForwardError{
+		Tool:           "conjoiner",
+		Code:           "CONJOINER_POLICY_INVALID",
+		EnvVar:         epvp.PolicyEnvVar,
+		Field:          field,
+		Summary:        ux.SanitizeSingleLine(pErr.Error()),
+		RemediationCmd: "conjoiner policy validate --stdin",
+		WhyOneLiner:    "BONJOSKI_POLICY_CONJOINER failed fail-closed PPMS v1 schema validation at startup.",
+		ExitCode:       ux.ExitPolicyDeny,
+	}
+	_ = ffe.Render(stderr, resolveJSONFlag(args, defaultJSONOutput()), resolveBoolFlag(args, "why"))
+	return ux.ExitPolicyDeny
+}
+
+func effectivePassToolTTL(pass *agentpass.AgentPass) time.Duration {
+	if pass == nil || pass.TokenTTL <= 0 {
+		return agentpass.DefaultToolTokenTTL
+	}
+	return time.Duration(pass.TokenTTL) * time.Second
+}
+
+func startupPolicyPreflight(args []string, stderr io.Writer) int {
+	if isPolicyExemptCommand(args) {
+		return 0
+	}
+	if _, _, pErr := epvp.LoadFromEnv(); pErr != nil {
+		return renderInvalidPolicyError(args, stderr, pErr)
+	}
+	return 0
+}
+
 func main() {
 	exeName := filepath.Base(os.Args[0])
 	if exeName == "mcp-conjoiner-proxy" {
+		if preCode := startupPolicyPreflight(append([]string{"mcp-proxy"}, os.Args[1:]...), os.Stderr); preCode != 0 {
+			os.Exit(preCode)
+		}
 		if err := initRevocations(); err != nil {
 			_, _ = fmt.Fprintf(os.Stderr, "Error loading revocations store: %v\n", err)
 			os.Exit(ux.ExitPolicyDeny)
@@ -323,6 +388,9 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		printUsage(stdout)
 		return ux.ExitOK
+	}
+	if preCode := startupPolicyPreflight(args, stderr); preCode != 0 {
+		return preCode
 	}
 
 	sub := args[0]
@@ -499,6 +567,15 @@ Run ` + "`conjoiner token <subcommand> --help`" + ` for detailed flags.`
 		if *scopeFlag == "" {
 			return renderUsageErr(stderr, "CONJOINER_TOKEN_MISSING_SCOPE", "--scope is required", "conjoiner token issue --scope fs:read:./src", *asJSON, *showWhy)
 		}
+		epvpPol, epvpActive, envErr := epvp.LoadFromEnv()
+		if envErr != nil {
+			return renderInvalidPolicyError(args, stderr, envErr)
+		}
+		if epvpActive {
+			if ttlErr := epvpPol.CheckTokenTTL(*ttlFlag); ttlErr != nil {
+				return renderPolicyDeny(stderr, "CONJOINER_POLICY_TTL_DENIED", ttlErr.Error(), "conjoiner policy validate --stdin", "Requested token TTL exceeds BONJOSKI_POLICY_CONJOINER max_token_ttl_seconds.", "scope", *asJSON, *showWhy)
+			}
+		}
 
 		keys, err := getOrGenerateBrokerKeys()
 		if err != nil {
@@ -577,6 +654,15 @@ Run ` + "`conjoiner token <subcommand> --help`" + ` for detailed flags.`
 		if pErr != nil {
 			return renderUsageErr(stderr, "CONJOINER_TOKEN_ATTENUATE_MISSING_ARGS", pErr.Error(), "conjoiner token attenuate --parent \"$TOKEN_JSON\" --requested-scope fs:read:./src", *asJSON, *showWhy)
 		}
+		epvpPol, epvpActive, envErr := epvp.LoadFromEnv()
+		if envErr != nil {
+			return renderInvalidPolicyError(args, stderr, envErr)
+		}
+		if epvpActive {
+			if ttlErr := epvpPol.CheckTokenTTL(*ttlFlag); ttlErr != nil {
+				return renderPolicyDeny(stderr, "CONJOINER_POLICY_TTL_DENIED", ttlErr.Error(), "conjoiner policy validate --stdin", "Requested token TTL exceeds BONJOSKI_POLICY_CONJOINER max_token_ttl_seconds.", "scope", *asJSON, *showWhy)
+			}
+		}
 
 		exchangeURI := token.DefaultExchangeURI
 
@@ -616,6 +702,11 @@ Run ` + "`conjoiner token <subcommand> --help`" + ` for detailed flags.`
 		if parentTok, ptErr := token.ParseAndVerifyToken(parentJWT, keys.PublicKey, time.Now().UTC()); ptErr == nil {
 			if sErr := enforceSessionIsolation(parentTok.SessionID); sErr != nil {
 				return renderPolicyDeny(stderr, "CONJOINER_SESSION_ISOLATION_DENIED", fmt.Sprintf("Session isolation check failed: %v", sErr), "conjoiner token issue --scope <scopes>", "Parent token bound to another session cannot be attenuated across CONJOINER_SESSION_ID boundaries.", "dpop", *asJSON, *showWhy)
+			}
+			if epvpActive {
+				if dErr := epvpPol.CheckDelegationDepth(parentTok.Depth); dErr != nil {
+					return renderPolicyDeny(stderr, "CONJOINER_POLICY_DEPTH_DENIED", dErr.Error(), "conjoiner policy validate --stdin", "Parent token depth reached BONJOSKI_POLICY_CONJOINER max_delegation_depth.", "scope", *asJSON, *showWhy)
+				}
 			}
 		}
 
@@ -909,6 +1000,15 @@ Subcommands:
 			}
 			if sErr := enforceSessionIsolation(pass.SessionID); sErr != nil {
 				return renderPolicyDeny(stderr, "CONJOINER_SESSION_ISOLATION_DENIED", fmt.Sprintf("Session isolation check failed: %v", sErr), "conjoiner agentpass issue --scope <scopes>", "AgentPass bound to another session cannot cross CONJOINER_SESSION_ID boundaries.", "dpop", *asJSON, *showWhy)
+			}
+			epvpPol, epvpActive, envErr := epvp.LoadFromEnv()
+			if envErr != nil {
+				return renderInvalidPolicyError(args, stderr, envErr)
+			}
+			if epvpActive {
+				if ttlErr := epvpPol.CheckTokenTTL(effectivePassToolTTL(pass)); ttlErr != nil {
+					return renderPolicyDeny(stderr, "CONJOINER_POLICY_TTL_DENIED", ttlErr.Error(), "conjoiner policy validate --stdin", "AgentPass token_ttl exceeds BONJOSKI_POLICY_CONJOINER max_token_ttl_seconds.", "scope", *asJSON, *showWhy)
+				}
 			}
 
 			// Pre-flight scope check: fail fast
@@ -1281,10 +1381,24 @@ func runMCPShimCommand(args []string, stdin io.Reader, stdout, stderr io.Writer)
 		}
 	}
 
+	epvpPol, epvpActive, envErr := epvp.LoadFromEnv()
+	if envErr != nil {
+		return renderInvalidPolicyError(args, stderr, envErr)
+	}
+	var policyMCPTools []string
+	if epvpActive {
+		if epvpPol.AllowedMCPTools == nil {
+			policyMCPTools = []string{}
+		} else {
+			policyMCPTools = make([]string, len(epvpPol.AllowedMCPTools))
+			copy(policyMCPTools, epvpPol.AllowedMCPTools)
+		}
+	}
 	cfg := mcp.Config{
 		TargetCommand:           targetArgs[0],
 		TargetArgs:              targetArgs[1:],
 		AllowedScopes:           allowedScopes,
+		AllowedMCPTools:         policyMCPTools,
 		Token:                   tokStr,
 		SessionID:               resolveActiveSessionID(),
 		BrokerPubKey:            brokerPubKey,
@@ -1493,6 +1607,15 @@ Run ` + "`conjoiner agentpass <subcommand> --help`" + ` for detailed flags.`
 		if *scopeFlag == "" {
 			return renderUsageErr(stderr, "CONJOINER_AGENTPASS_MISSING_SCOPE", "--scope is required", "conjoiner agentpass issue --scope fs:read:./src", *jsonFlag, *showWhy)
 		}
+		epvpPol, epvpActive, envErr := epvp.LoadFromEnv()
+		if envErr != nil {
+			return renderInvalidPolicyError(args, stderr, envErr)
+		}
+		if epvpActive {
+			if ttlErr := epvpPol.CheckTokenTTL(*tokenTTLFlag); ttlErr != nil {
+				return renderPolicyDeny(stderr, "CONJOINER_POLICY_TTL_DENIED", ttlErr.Error(), "conjoiner policy validate --stdin", "Requested token TTL exceeds BONJOSKI_POLICY_CONJOINER max_token_ttl_seconds.", "scope", *jsonFlag, *showWhy)
+			}
+		}
 
 		keys, err := getOrGenerateBrokerKeys()
 		if err != nil {
@@ -1521,6 +1644,9 @@ Run ` + "`conjoiner agentpass <subcommand> --help`" + ` for detailed flags.`
 			RequireHardware: *hardwareFlag,
 			Lifetime:        *ttlFlag,
 			TokenTTL:        *tokenTTLFlag,
+		}
+		if epvpActive && epvpPol.MaxDelegationDepth > 0 {
+			opts.MaxDepth = epvpPol.MaxDelegationDepth
 		}
 
 		pass, signed, err := agentpass.IssueRootPass(opts, keys.PrivateKey, now)
@@ -1579,6 +1705,10 @@ Run ` + "`conjoiner agentpass <subcommand> --help`" + ` for detailed flags.`
 		if pErr != nil {
 			return renderUsageErr(stderr, "CONJOINER_AGENTPASS_ATTENUATE_MISSING_ARGS", pErr.Error(), "conjoiner agentpass attenuate --parent <jwt> --requested-scope <scopes>", *jsonFlag, *showWhy)
 		}
+		epvpPol, epvpActive, envErr := epvp.LoadFromEnv()
+		if envErr != nil {
+			return renderInvalidPolicyError(args, stderr, envErr)
+		}
 
 		keys, err := getOrGenerateBrokerKeys()
 		if err != nil {
@@ -1593,6 +1723,11 @@ Run ` + "`conjoiner agentpass <subcommand> --help`" + ` for detailed flags.`
 		}
 		if sErr := enforceSessionIsolation(parentPass.SessionID); sErr != nil {
 			return renderPolicyDeny(stderr, "CONJOINER_SESSION_ISOLATION_DENIED", fmt.Sprintf("Session isolation check failed: %v", sErr), "conjoiner agentpass issue --scope <scopes>", "Parent AgentPass bound to another session cannot be attenuated across CONJOINER_SESSION_ID boundaries.", "dpop", *jsonFlag, *showWhy)
+		}
+		if epvpActive {
+			if dErr := epvpPol.CheckDelegationDepth(parentPass.DelegationDepth); dErr != nil {
+				return renderPolicyDeny(stderr, "CONJOINER_POLICY_DEPTH_DENIED", dErr.Error(), "conjoiner policy validate --stdin", "Parent AgentPass delegation depth reached BONJOSKI_POLICY_CONJOINER max_delegation_depth.", "scope", *jsonFlag, *showWhy)
+			}
 		}
 
 		dpopThumb := *dpopFlag
@@ -1613,7 +1748,11 @@ Run ` + "`conjoiner agentpass <subcommand> --help`" + ` for detailed flags.`
 			Lifetime:       *ttlFlag,
 		}
 
-		childPass, childSigned, err := agentpass.AttenuatePass(parentPass, childOpts, keys.PrivateKey, now)
+		parentForAtten := *parentPass
+		if epvpActive && epvpPol.MaxDelegationDepth > 0 && parentForAtten.MaxDepth > epvpPol.MaxDelegationDepth {
+			parentForAtten.MaxDepth = epvpPol.MaxDelegationDepth
+		}
+		childPass, childSigned, err := agentpass.AttenuatePass(&parentForAtten, childOpts, keys.PrivateKey, now)
 		if err != nil {
 			return renderPolicyDeny(stderr, "CONJOINER_AGENTPASS_ATTENUATE_DENIED", fmt.Sprintf("Error attenuating AgentPass: %v", err), "conjoiner explain scope --why", "Child scopes must be a strict subset of the parent AgentPass scopes.", "scope", *jsonFlag, *showWhy)
 		}
@@ -1723,6 +1862,15 @@ Run ` + "`conjoiner agentpass <subcommand> --help`" + ` for detailed flags.`
 		}
 		if sErr := enforceSessionIsolation(pass.SessionID); sErr != nil {
 			return renderPolicyDeny(stderr, "CONJOINER_SESSION_ISOLATION_DENIED", fmt.Sprintf("Session isolation check failed: %v", sErr), "conjoiner agentpass issue --scope <scopes>", "AgentPass bound to another session cannot cross CONJOINER_SESSION_ID boundaries.", "dpop", *asJSON, *showWhy)
+		}
+		epvpPol, epvpActive, envErr := epvp.LoadFromEnv()
+		if envErr != nil {
+			return renderInvalidPolicyError(args, stderr, envErr)
+		}
+		if epvpActive {
+			if ttlErr := epvpPol.CheckTokenTTL(effectivePassToolTTL(pass)); ttlErr != nil {
+				return renderPolicyDeny(stderr, "CONJOINER_POLICY_TTL_DENIED", ttlErr.Error(), "conjoiner policy validate --stdin", "AgentPass token_ttl exceeds BONJOSKI_POLICY_CONJOINER max_token_ttl_seconds.", "scope", *asJSON, *showWhy)
+			}
 		}
 
 		// Pre-flight scope check: fail fast before prompting for hardware biometrics

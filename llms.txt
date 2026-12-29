@@ -1,4 +1,4 @@
-# Conjoiner (`v0.5.2`)
+# Conjoiner (`v0.5.3`)
 
 > NIST SP 800-207A agentic IAM broker and deterministic tool gateway enforcing FIPS 204 ML-DSA-87 RFC 9449 DPoP proofs, SHA-512 digests, and monotonic scope attenuation.
 
@@ -9,7 +9,7 @@
 - **Ultra-Short Ephemeral TTL:** 30-second default lifetime with 60-second policy ceiling.
 - **Deterministic Policy Gateway & Canonical MCP Shim:** Executes allowlisted tools via `conjoiner gate exec` (alias `run`) and `conjoiner mcp shim` (`TokenScope ∩ FlagScope`).
 
-## Live CLI Usage (`v0.5.2`)
+## Live CLI Usage (`v0.5.3`)
 - `conjoiner token <issue|attenuate|verify|revoke>` (supports stdin `-` for `--parent`/`--token`, and `--all-sessions` on `revoke`).
 - `conjoiner agentpass <issue|attenuate|verify|mint-token|exec>` (supports stdin `-` for `--parent`/`--pass`, `--dry-run` & `-q`/`--raw` on `mint-token`).
 - `conjoiner dpop keygen`: Generate an ephemeral FIPS 204 ML-DSA-87 DPoP keypair.
@@ -20,7 +20,7 @@
 - `conjoiner doctor [--json] [--fix]` & `conjoiner status [--why] [--json] [--all-sessions]`: Checks/repairs `CONJOINER_RUNTIME_DIR` (`0700`/`0600`), broker keys, and session-scoped revocations.
 - `conjoiner explain [dpop|scope|blast-radius|kill-switch|mcp] [--why] [--json]`, `conjoiner policy <manifest|validate --stdin>`, `conjoiner completion <bash|zsh|fish>`, `conjoiner version [--json]`.
 - Exit Codes: `0` ok | `1` runtime error | `2` usage/flag error | `10` DPoP/scope/revocation/ledger/policy denial (`UB-MCP-v1`).
-- Environment: `CONJOINER_OUTPUT=json`, `CONJOINER_RUNTIME_DIR`, `CONJOINER_SESSION_ID` (`FABRIAL_SESSION_ID`), `CONJOINER_STRICT_MODE=1`, `CONJOINER_BROKER_PUBKEY`, `CONJOINER_TOKEN`, `CONJOINER_SCOPES`.
+- Environment: `CONJOINER_OUTPUT=json`, `CONJOINER_RUNTIME_DIR`, `CONJOINER_SESSION_ID` (`FABRIAL_SESSION_ID`), `CONJOINER_STRICT_MODE=1`, `CONJOINER_BROKER_PUBKEY`, `CONJOINER_TOKEN`, `CONJOINER_SCOPES`, `BONJOSKI_POLICY_CONJOINER` (fail-closed `<=64 KiB` startup EPVP policy; exit `10` redacted error; `help`/`version`/`doctor`/`policy manifest|validate` exempt).
 
 ## Key Paths & Integration
 - Runtime Dir: `$CONJOINER_RUNTIME_DIR` or `~/.conjoiner/` (`0700`) — Broker Key: `broker.mldsa87.key` (`0600`) | Revocations: `revocations.json` (`0600`)

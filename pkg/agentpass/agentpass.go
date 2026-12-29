@@ -237,6 +237,9 @@ func IssueRootPass(opts IssueOptions, brokerPrivKey *mldsa.PrivateKey, now time.
 	}
 
 	tokenTTL := opts.TokenTTL
+	if tokenTTL > 0 && tokenTTL < time.Second {
+		return nil, "", errors.New("agentpass token_ttl must be at least 1s when set")
+	}
 	if tokenTTL <= 0 {
 		tokenTTL = DefaultToolTokenTTL
 	}

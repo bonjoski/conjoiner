@@ -84,6 +84,27 @@ func TestFixForward_ANSIStripping(t *testing.T) {
 	if decoded.Code != "CONJOINER_TEST_ESCAPE" || decoded.Tool != "conjoiner" || decoded.ExitCode != 1 {
 		t.Fatalf("unexpected decoded JSON fields: %+v", decoded)
 	}
+
+	// Verify EnvVar and Field JSON sanitization.
+	envErr := &FixForwardError{
+		Tool:     "conjoiner",
+		Code:     "CONJOINER_POLICY_INVALID",
+		EnvVar:   "BONJOSKI_POLICY_CONJOINER" + osc52BEL,
+		Field:    "$" + csiRed + "\nEVIL",
+		Summary:  "invalid",
+		ExitCode: ExitPolicyDeny,
+	}
+	var eBuf bytes.Buffer
+	if err := envErr.Render(&eBuf, true, false); err != nil {
+		t.Fatalf("Render EnvVar/Field JSON failed: %v", err)
+	}
+	if strings.ContainsRune(eBuf.String(), 0x1b) || strings.Contains(eBuf.String(), "SGVsbG8") || strings.Contains(eBuf.String(), "[31m") {
+		t.Fatalf("EnvVar/Field JSON leaked terminal escape sequence: %q", eBuf.String())
+	}
+	var eDec FixForwardError
+	if err := json.Unmarshal(eBuf.Bytes(), &eDec); err != nil || eDec.EnvVar != "BONJOSKI_POLICY_CONJOINER" || eDec.Field != "$FAKE_ERROR EVIL" {
+		t.Fatalf("unexpected sanitized EnvVar/Field: err=%v decoded=%+v", err, eDec)
+	}
 }
 
 func TestFixForward_NoShellInjectionInRemediation(t *testing.T) {

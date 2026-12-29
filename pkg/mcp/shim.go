@@ -112,11 +112,24 @@ func SanitizeChildEnv(environ []string) []string {
 	return clean
 }
 
+func isMCPToolAllowlisted(toolName string, allowed []string) bool {
+	if toolName == "" {
+		return false
+	}
+	for _, entry := range allowed {
+		if toolName == entry {
+			return true
+		}
+	}
+	return false
+}
+
 // Config configures the transparent MCP transport shim.
 type Config struct {
 	TargetCommand           string
 	TargetArgs              []string
 	AllowedScopes           []string
+	AllowedMCPTools         []string
 	Token                   string
 	BrokerPubKey            *mldsa.PublicKey
 	DPoPKeyResolver         token.DPoPKeyResolver
@@ -422,6 +435,12 @@ func NewTransportShim(cfg Config) (*TransportShim, error) {
 	}
 	if pinStore != nil {
 		ubMCPv1 = true
+	}
+
+	if cfg.AllowedMCPTools != nil {
+		cloned := make([]string, len(cfg.AllowedMCPTools))
+		copy(cloned, cfg.AllowedMCPTools)
+		cfg.AllowedMCPTools = cloned
 	}
 
 	return &TransportShim{
@@ -1069,6 +1088,22 @@ func (s *TransportShim) processInboundLine(line []byte, clientOut io.Writer) ([]
 			activeSessionID = s.verifiedToken.Subject
 		}
 
+		if s.cfg.AllowedMCPTools != nil && !isMCPToolAllowlisted(params.Name, s.cfg.AllowedMCPTools) {
+			sirID := s.recordSIR(activeSessionID, params.Name, "", params.Arguments, ledger.VerdictDenyScope, "tool blocked by allowed_mcp_tools policy")
+			s.writeToolDenial(clientOut, msg.ID, ErrCodePolicyViolation,
+				"Conjoiner policy blocked tool call: tool is not permitted by allowed_mcp_tools",
+				UBMCPv1Error{
+					Code:           "CONJOINER_POLICY_TOOL_BLOCKED",
+					ExitCode:       ExitCodePolicyDeny,
+					Retryable:      false,
+					Summary:        "Paused tool call: tool is not listed in BONJOSKI_POLICY_CONJOINER allowed_mcp_tools.",
+					RemediationCmd: "conjoiner policy validate --stdin",
+					Why:            "Explicit allowed_mcp_tools policy restricts which MCP tools may execute.",
+					ReceiptID:      sirID,
+				})
+			return nil, false
+		}
+
 		// 0a. Validate Token/Session revocation status on tool dispatch
 		if s.revocationStore != nil {
 			checkJTI := s.ActiveCorrelationJTI()
@@ -1595,7 +1630,7 @@ func (s *TransportShim) handleOutboundLine(line []byte) []byte {
 			filtered := make([]ToolDef, 0, len(toolResult.Tools))
 			for i, t := range toolResult.Tools {
 				tScope, err := attenuation.ParseScope(fmt.Sprintf("tool:exec:%s", t.Name))
-				if err == nil && s.scopeSet.Contains(tScope) {
+				if err == nil && s.scopeSet.Contains(tScope) && (s.cfg.AllowedMCPTools == nil || isMCPToolAllowlisted(t.Name, s.cfg.AllowedMCPTools)) {
 					if s.pinStore != nil && i < len(rawList.Tools) {
 						if pinErr := s.pinStore.VerifyToolEntry(rawList.Tools[i]); pinErr != nil {
 							_ = s.recordSIR(sessID, t.Name, "", nil, ledger.VerdictDenyDrift, pinErr.Error())
