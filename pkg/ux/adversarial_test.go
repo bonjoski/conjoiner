@@ -197,3 +197,26 @@ func TestHeadlessConcurrency_N8NoPrompts(t *testing.T) {
 		t.Fatalf("N=8 concurrent renders exceeded 500ms budget: %v", elapsed)
 	}
 }
+
+func TestFixForward_ANSIOnlyExplainTopicFallback(t *testing.T) {
+	e := &FixForwardError{
+		Tool:         "conjoiner",
+		Code:         "CONJOINER_TEST_TOPIC",
+		Summary:      "Blocked action",
+		WhyOneLiner:  "Keep scopes minimal.",
+		DeepWhy:      "Detailed security explanation.",
+		ExplainTopic: "\x1b[31m\u200b",
+		ExitCode:     ExitPolicyDeny,
+	}
+	var buf bytes.Buffer
+	if err := e.Render(&buf, false, false); err != nil {
+		t.Fatalf("Render failed: %v", err)
+	}
+	out := buf.String()
+	if strings.Contains(out, "explain `") || strings.Contains(out, "explain  ") {
+		t.Fatalf("ANSI-only ExplainTopic produced broken explain hint: %q", out)
+	}
+	if !strings.Contains(out, "re-run with --why for details") {
+		t.Fatalf("expected fallback --why hint when sanitized ExplainTopic is empty, got: %q", out)
+	}
+}

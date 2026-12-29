@@ -55,6 +55,7 @@ func TestValidate_AdversarialVectorsAndConcurrency(t *testing.T) {
 		{"spoofed tool", `{"protocol_version":"1.0","tool":"airlock","policy":{"dpop_required":true,"monotonic_attenuation":true}}`, "TOOL_MISMATCH"},
 		{"missing required", `{"protocol_version":"1.0","tool":"conjoiner","policy":{"dpop_required":true}}`, "REQUIRED_FIELD"},
 		{"unknown field", `{"protocol_version":"1.0","tool":"conjoiner","policy":{"dpop_required":true,"monotonic_attenuation":true,"allow_bearer":true}}`, "UNKNOWN_FIELD"},
+		{"whitespace array item", `{"protocol_version":"1.0","tool":"conjoiner","policy":{"dpop_required":true,"monotonic_attenuation":true,"allowed_mcp_tools":[" read_file"]}}`, "INVALID_VALUE"},
 		{"ttl out of range", `{"protocol_version":"1.0","tool":"conjoiner","policy":{"dpop_required":true,"monotonic_attenuation":true,"max_token_ttl_seconds":9999}}`, "OUT_OF_RANGE"},
 	} {
 		t.Run(bad.name, func(t *testing.T) {
@@ -189,8 +190,14 @@ func TestLoadFromEnvValue_EmptyAllowlistAndHardening(t *testing.T) {
 	if _, _, err := LoadFromEnvValue(deep, true); err == nil {
 		t.Fatalf("deeply nested JSON must fail closed")
 	}
-	if !hasControlChars("bad\u009b[31m") || !hasControlChars("bad\u202eoverride") {
-		t.Fatalf("hasControlChars must reject C1 and bidi override runes")
+	if _, _, err := LoadFromEnvValue(`{"dpop_required":true,"monotonic_attenuation":true,"allowed_mcp_tools":["bad\u009b[31m"]}`, true); err == nil {
+		t.Fatalf("C1 control characters must fail closed")
+	}
+	if _, _, err := LoadFromEnvValue(`{"dpop_required":true,"monotonic_attenuation":true,"allowed_mcp_tools":["bad\u202eoverride"]}`, true); err == nil {
+		t.Fatalf("bidi override runes must fail closed")
+	}
+	if _, _, err := LoadFromEnvValue(`{"dpop_required":true,"monotonic_attenuation":true,"allowed_mcp_tools":["bad\u200bcf"]}`, true); err == nil {
+		t.Fatalf("Unicode Cf zero-width runes must fail closed")
 	}
 }
 
@@ -205,4 +212,24 @@ func FuzzLoadFromEnvValue(f *testing.F) {
 			t.Fatalf("unset policy must return active=false err=nil")
 		}
 	})
+}
+
+func TestValidateBytes_WhitespaceAudienceSinglePass(t *testing.T) {
+	raw := []byte(`{"protocol_version":"1.0","tool":"conjoiner","policy":{"dpop_required":true,"monotonic_attenuation":true,"allowed_target_audiences":[" fabrial-control-plane"]}}`)
+	resp := ValidateBytes(raw)
+	if resp.Valid || len(resp.Errors) == 0 || resp.Errors[0].Code != "INVALID_VALUE" {
+		t.Fatalf("expected INVALID_VALUE on whitespace audience, got %+v", resp)
+	}
+}
+
+func TestValidate_UnknownFieldNormalizedToRoot(t *testing.T) {
+	raw := []byte(`{"protocol_version":"1.0","tool":"conjoiner","policy":{"dpop_required":true,"monotonic_attenuation":true,"SECRET_KEY_NAME":true}}`)
+	resp := ValidateBytes(raw)
+	if resp.Valid || len(resp.Errors) == 0 || resp.Errors[0].Code != "UNKNOWN_FIELD" || resp.Errors[0].Field != "$" {
+		t.Fatalf("expected UNKNOWN_FIELD with Field='$', got %+v", resp)
+	}
+	errs := ValidatePolicyBlock([]byte(`{"dpop_required":true,"monotonic_attenuation":true,"SECRET_KEY_NAME":true}`))
+	if len(errs) == 0 || errs[0].Code != "UNKNOWN_FIELD" || errs[0].Field != "$" {
+		t.Fatalf("expected ValidatePolicyBlock UNKNOWN_FIELD Field='$', got %+v", errs)
+	}
 }

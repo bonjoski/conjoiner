@@ -7,11 +7,12 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"runtime/debug"
 	"strconv"
 	"strings"
 
+	kitbuildinfo "github.com/bonjoski/kit/buildinfo"
 	"github.com/bonjoski/conjoiner/pkg/ux"
+	"github.com/bonjoski/conjoiner/pkg/version"
 )
 
 func isConjoinerStrictMode() bool {
@@ -169,15 +170,13 @@ func renderPolicyDeny(stderr io.Writer, code, msg, fix, why, topic string, asJSO
 }
 
 func buildCommit() string {
-	if bi, ok := debug.ReadBuildInfo(); ok {
-		for _, s := range bi.Settings {
-			if s.Key == "vcs.revision" && strings.TrimSpace(s.Value) != "" {
-				if len(s.Value) > 12 {
-					return s.Value[:12]
-				}
-				return s.Value
-			}
-		}
+	info := kitbuildinfo.Resolve("conjoiner", version.Version, "", "")
+	c := strings.TrimSpace(info.Commit)
+	if c == "" || c == "none" {
+		return "dev"
 	}
-	return "dev"
+	if len(c) > 12 {
+		return c[:12]
+	}
+	return c
 }

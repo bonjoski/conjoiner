@@ -588,3 +588,13 @@ func TestCLI_CanonicalExit10PolicyDenialsAndAmbientTokenIntersection(t *testing.
 		t.Fatalf("CONJOINER_BROKER_PUBKEY verification must not create ~/.conjoiner/broker.mldsa87.key (statErr=%v)", statErr)
 	}
 }
+
+func TestBuildCommit_ShortSHAAndDevFallback(t *testing.T) {
+	c := buildCommit()
+	if c == "" {
+		t.Fatal("buildCommit returned empty string")
+	}
+	if c != "dev" && len(c) > 12 {
+		t.Fatalf("buildCommit must truncate VCS revisions to <=12 chars, got %q (len=%d)", c, len(c))
+	}
+}

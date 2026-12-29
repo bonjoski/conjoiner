@@ -199,6 +199,9 @@ func (e *Engine) RedactWithTokenMap(input string, tm *TokenMap) (string, error) 
 			if isNonSecretAssignmentValue(candidate) {
 				continue
 			}
+			if p.MinLen > 0 && len(candidate) < p.MinLen {
+				continue
+			}
 
 			if p.Entropy > 0 && !IsHighEntropy(candidate, p.MinLen, p.Entropy) {
 				continue
@@ -271,7 +274,7 @@ func (e *Engine) FailClosedWireGuard(payload []byte) error {
 			matches := p.Regex.FindAllStringSubmatch(s, -1)
 			for _, m := range matches {
 				if len(m) > 1 && len(m[1]) > 0 {
-					if !isNonSecretAssignmentValue(m[1]) {
+					if !isNonSecretAssignmentValue(m[1]) && (p.MinLen <= 0 || len(m[1]) >= p.MinLen) {
 						return fmt.Errorf("%w: unshielded credential in %s", ErrSecretLeakageDetected, p.Name)
 					}
 				}
