@@ -502,11 +502,14 @@ type HTTPTransportServer struct {
 	rpcHandler func(ctx context.Context, rawLine []byte) ([]byte, error)
 	mu         sync.Mutex
 	started    bool
+	closed     bool
 	listener   net.Listener
 	httpServer *http.Server
 	actualAddr string
 	done       chan struct{}
 	doneOnce   sync.Once
+	wg         sync.WaitGroup
+	errCh      chan error
 }
 
 // NewHTTPTransportServer builds a fail-closed loopback HTTP/SSE MCP server.
@@ -539,6 +542,7 @@ func NewHTTPTransportServer(cfg LoopbackHTTPConfig, rpcHandler func(ctx context.
 		guard:      guard,
 		rpcHandler: rpcHandler,
 		done:       make(chan struct{}),
+		errCh:      make(chan error, 1),
 	}
 
 	mux := http.NewServeMux()
@@ -568,10 +572,18 @@ func (s *HTTPTransportServer) Guard() *LoopbackHTTPGuard {
 	return s.guard
 }
 
+// Errors returns a buffered channel receiving any unexpected Serve error.
+func (s *HTTPTransportServer) Errors() <-chan error {
+	return s.errCh
+}
+
 // Start binds strictly to loopback and begins serving HTTP/SSE MCP requests.
 func (s *HTTPTransportServer) Start() (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return "", http.ErrServerClosed
+	}
 	if s.started {
 		return "", errors.New("http mcp transport server already started")
 	}
@@ -596,8 +608,16 @@ func (s *HTTPTransportServer) Start() (string, error) {
 	s.listener = ln
 	s.actualAddr = actual
 	srv := s.httpServer
+	s.wg.Add(1)
 	go func() {
-		_ = srv.Serve(ln)
+		defer s.wg.Done()
+		defer s.doneOnce.Do(func() { close(s.done) })
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			select {
+			case s.errCh <- err:
+			default:
+			}
+		}
 	}()
 	return "http://" + actual, nil
 }
@@ -606,16 +626,21 @@ func (s *HTTPTransportServer) Start() (string, error) {
 func (s *HTTPTransportServer) Close(ctx context.Context) error {
 	s.doneOnce.Do(func() { close(s.done) })
 	s.mu.Lock()
+	s.closed = true
 	srv := s.httpServer
 	s.mu.Unlock()
 	if srv == nil {
+		s.wg.Wait()
 		return nil
 	}
-	if err := srv.Shutdown(ctx); err != nil {
-		_ = srv.Close()
-		return err
+	err := srv.Shutdown(ctx)
+	if err != nil {
+		if closeErr := srv.Close(); closeErr != nil {
+			err = errors.Join(err, closeErr)
+		}
 	}
-	return nil
+	s.wg.Wait()
+	return err
 }
 
 func (s *HTTPTransportServer) handleSSE(w http.ResponseWriter, r *http.Request) {

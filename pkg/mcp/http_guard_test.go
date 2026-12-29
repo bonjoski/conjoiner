@@ -377,3 +377,106 @@ func TestHTTPTransportServer_StrictJSONValidationCloseActiveSSEAndLocalhostBind(
 		t.Fatalf("Close with active SSE stream should succeed promptly without timeout, got: %v", err)
 	}
 }
+
+func TestHTTPTransportServer_ServeErrorPropagationAndWaitOnClose(t *testing.T) {
+	srv, err := NewHTTPTransportServer(LoopbackHTTPConfig{
+		ListenAddr: "127.0.0.1:0",
+	}, func(_ context.Context, rawLine []byte) ([]byte, error) {
+		return rawLine, nil
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPTransportServer: %v", err)
+	}
+	if srv.Errors() == nil {
+		t.Fatal("expected non-nil Errors() channel")
+	}
+	if _, err := srv.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	// Force listener failure independently of Close() to verify Serve error propagation.
+	srv.mu.Lock()
+	ln := srv.listener
+	srv.mu.Unlock()
+	_ = ln.Close()
+
+	select {
+	case serveErr := <-srv.Errors():
+		if serveErr == nil {
+			t.Fatal("expected non-nil serve error on forced listener close")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Serve error propagation via Errors()")
+	}
+
+	closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := srv.Close(closeCtx); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}
+
+func TestHTTPTransportServer_ConcurrentStartAndCloseRace(t *testing.T) {
+	for i := 0; i < 20; i++ {
+		srv, err := NewHTTPTransportServer(LoopbackHTTPConfig{
+			ListenAddr: "127.0.0.1:0",
+		}, func(_ context.Context, rawLine []byte) ([]byte, error) {
+			return rawLine, nil
+		})
+		if err != nil {
+			t.Fatalf("NewHTTPTransportServer: %v", err)
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_, _ = srv.Start()
+		}()
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		_ = srv.Close(ctx)
+		cancel()
+		<-done
+	}
+}
+
+func TestHTTPTransportServer_UnexpectedServeErrorClosesActiveSSE(t *testing.T) {
+	srv, err := NewHTTPTransportServer(LoopbackHTTPConfig{
+		ListenAddr: "127.0.0.1:0",
+	}, func(_ context.Context, rawLine []byte) ([]byte, error) {
+		return rawLine, nil
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPTransportServer: %v", err)
+	}
+	urlStr, err := srv.Start()
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = srv.Close(ctx)
+	}()
+
+	reqCtx, reqCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer reqCancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, urlStr+"/sse", nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	resp, err := (&http.Client{}).Do(req)
+	if err != nil {
+		t.Fatalf("GET /sse: %v", err)
+	}
+	defer resp.Body.Close()
+
+	srv.mu.Lock()
+	ln := srv.listener
+	srv.mu.Unlock()
+	_ = ln.Close()
+
+	select {
+	case <-srv.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected unexpected Serve exit to close s.done and unblock active SSE streams")
+	}
+}
