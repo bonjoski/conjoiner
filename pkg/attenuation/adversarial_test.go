@@ -271,4 +271,3 @@ func TestAdversarial_MonotonicAttenuationStrictInvariance(t *testing.T) {
 		t.Fatalf("expected exactly [git:read], got: %v", effective.Strings())
 	}
 }
-

@@ -729,4 +729,3 @@ func TestGatewayWorkflowBoundScopeAttenuation(t *testing.T) {
 		t.Errorf("expected VerdictDenyScope in CRP proof, got %v", rejErr.Proof.Verdict)
 	}
 }
-

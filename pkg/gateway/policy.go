@@ -102,6 +102,16 @@ func (e *DeterministicPolicyEngine) Evaluate(ctx context.Context, tok *token.Tas
 	default:
 	}
 
+	if err := validateToolMetadataAndArgs(execCtx); err != nil {
+		return err
+	}
+	if err := checkTokenScopeAuthorization(tok, execCtx); err != nil {
+		return err
+	}
+	return e.validateToolRule(execCtx)
+}
+
+func validateToolMetadataAndArgs(execCtx ExecutionContext) error {
 	if strings.TrimSpace(execCtx.ToolName) == "" || strings.TrimSpace(execCtx.Action) == "" {
 		return fmt.Errorf("%w: tool name and action are required", ErrPolicyViolation)
 	}
@@ -109,7 +119,6 @@ func (e *DeterministicPolicyEngine) Evaluate(ctx context.Context, tok *token.Tas
 		return fmt.Errorf("%w: action '%s' must not begin with a flag prefix", ErrPolicyViolation, execCtx.Action)
 	}
 
-	// 1. Argument & Action Injection Sanitization
 	for _, meta := range forbiddenMetachars {
 		if strings.Contains(execCtx.ToolName, meta) || strings.Contains(execCtx.Action, meta) || strings.Contains(execCtx.Resource, meta) {
 			return fmt.Errorf("%w: tool metadata contains forbidden metacharacter", ErrCommandInjectionDetected)
@@ -124,18 +133,18 @@ func (e *DeterministicPolicyEngine) Evaluate(ctx context.Context, tok *token.Tas
 		}
 	}
 
-	// 1.5. Unauthorized Reflection Guard: prevent attempts to dump env vars or MCP schemas
 	if match := reflectionRegex.FindString(execCtx.ToolName + " " + execCtx.Action + " " + execCtx.Resource + " " + strings.Join(execCtx.Arguments, " ")); match != "" {
 		return fmt.Errorf("%w: matched reflection signature '%s'", ErrUnauthorizedReflectionDetected, match)
 	}
 
-	// 2. Path Traversal Check
 	if strings.Contains(execCtx.Resource, "..") {
 		return fmt.Errorf("%w: resource '%s' contains directory traversal sequence",
 			ErrPathTraversalDetected, execCtx.Resource)
 	}
+	return nil
+}
 
-	// 3. Token Scope Capability Check
+func checkTokenScopeAuthorization(tok *token.TaskToken, execCtx ExecutionContext) error {
 	scopeSet, err := tok.ScopeSet()
 	if err != nil {
 		return fmt.Errorf("failed to parse token scopes: %w", err)
@@ -156,30 +165,24 @@ func (e *DeterministicPolicyEngine) Evaluate(ctx context.Context, tok *token.Tas
 		})
 	}
 
-	authorized := false
 	for _, cand := range candidateScopes {
 		if scopeSet.Contains(cand) {
-			authorized = true
-			break
+			return nil
 		}
 	}
+	return fmt.Errorf("%w: token scopes %v do not authorize tool '%s' action '%s' on resource '%s'",
+		ErrScopeInsufficient, tok.Scope, execCtx.ToolName, execCtx.Action, execCtx.Resource)
+}
 
-	if !authorized {
-		return fmt.Errorf("%w: token scopes %v do not authorize tool '%s' action '%s' on resource '%s'",
-			ErrScopeInsufficient, tok.Scope, execCtx.ToolName, execCtx.Action, execCtx.Resource)
-	}
-
-	// 4. Deterministic Tool Rule Validation (CNJ-04: fail closed on unknown tools, disallowed flags, or arbitrary args)
+func (e *DeterministicPolicyEngine) validateToolRule(execCtx ExecutionContext) error {
 	rule, exists := e.toolRules[execCtx.ToolName]
 	if !exists {
 		return fmt.Errorf("%w: tool '%s' has no registered deterministic policy rule", ErrPolicyViolation, execCtx.ToolName)
 	}
-
 	if len(rule.AllowedActions) > 0 && !rule.AllowedActions[execCtx.Action] {
 		return fmt.Errorf("%w: action '%s' is not in allowlist for tool '%s'",
 			ErrPolicyViolation, execCtx.Action, execCtx.ToolName)
 	}
-
 	if rule.MaxArguments > 0 && len(execCtx.Arguments) > rule.MaxArguments {
 		return fmt.Errorf("%w: argument count %d exceeds maximum allowed %d for tool '%s'",
 			ErrPolicyViolation, len(execCtx.Arguments), rule.MaxArguments, execCtx.ToolName)
@@ -193,17 +196,14 @@ func (e *DeterministicPolicyEngine) Evaluate(ctx context.Context, tok *token.Tas
 			}
 			continue
 		}
-
 		if strings.Contains(arg, "..") {
 			return fmt.Errorf("%w: argument '%s' contains directory traversal sequence",
 				ErrPathTraversalDetected, arg)
 		}
-
 		if !rule.AllowArbitraryArgs {
 			return fmt.Errorf("%w: arbitrary positional argument '%s' is not permitted for tool '%s'",
 				ErrPolicyViolation, arg, execCtx.ToolName)
 		}
 	}
-
 	return nil
 }

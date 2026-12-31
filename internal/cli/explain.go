@@ -1,10 +1,9 @@
-package main
+package cli
 
 import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"os"
 	"strconv"
 	"strings"
 
@@ -12,13 +11,6 @@ import (
 	"github.com/bonjoski/conjoiner/pkg/ux"
 	"github.com/bonjoski/conjoiner/pkg/version"
 )
-
-func handleExplainCommand(args []string) {
-	code := runExplain(args, os.Stdout, os.Stderr)
-	if code != 0 {
-		os.Exit(code)
-	}
-}
 
 func runExplain(args []string, stdout, stderr io.Writer) int {
 	asJSON := resolveJSONFlag(args, defaultJSONOutput())
@@ -116,13 +108,6 @@ func runExplain(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	return 0
-}
-
-func handleStatusCommand(args []string) {
-	code := runStatusIO(args, os.Stdout, os.Stderr)
-	if code != 0 {
-		os.Exit(code)
-	}
 }
 
 func runStatus(args []string, stdout io.Writer) int {

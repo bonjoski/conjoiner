@@ -1,4 +1,4 @@
-package main
+package cli
 
 import (
 	"bytes"
@@ -596,5 +596,76 @@ func TestBuildCommit_ShortSHAAndDevFallback(t *testing.T) {
 	}
 	if c != "dev" && len(c) > 12 {
 		t.Fatalf("buildCommit must truncate VCS revisions to <=12 chars, got %q (len=%d)", c, len(c))
+	}
+}
+
+func TestTokenVerifyRejectsRevokedToken(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("CONJOINER_ROOT_KEY", "")
+	t.Setenv("CONJOINER_BROKER_PUBKEY", "")
+	t.Setenv("CONJOINER_REVOCATIONS_FILE", filepath.Join(home, ".conjoiner", "revocations.json"))
+
+	var issueOut, issueErr bytes.Buffer
+	if code := runCLI([]string{"token", "issue", "--scope", "fs:read:./src", "--ttl", "30s"}, strings.NewReader(""), &issueOut, &issueErr); code != ux.ExitOK {
+		t.Fatalf("token issue failed: code=%d err=%q", code, issueErr.String())
+	}
+	var issued map[string]any
+	if err := json.Unmarshal(issueOut.Bytes(), &issued); err != nil {
+		t.Fatalf("unmarshal issued token: %v", err)
+	}
+	jwtStr, _ := issued["access_token"].(string)
+
+	var verifyOut, verifyErr bytes.Buffer
+	if code := runCLI([]string{"token", "verify", "--token", jwtStr, "--json"}, strings.NewReader(""), &verifyOut, &verifyErr); code != ux.ExitOK {
+		t.Fatalf("expected valid token before revocation, got code=%d err=%q", code, verifyErr.String())
+	}
+	var parsed token.TaskToken
+	if err := json.Unmarshal(verifyOut.Bytes(), &parsed); err != nil {
+		t.Fatalf("unmarshal verified token: %v", err)
+	}
+
+	var revOut, revErr bytes.Buffer
+	if code := runCLI([]string{"token", "revoke", "--jti", parsed.JTI}, strings.NewReader(""), &revOut, &revErr); code != ux.ExitOK {
+		t.Fatalf("token revoke failed: code=%d err=%q", code, revErr.String())
+	}
+
+	verifyOut.Reset()
+	verifyErr.Reset()
+	code := runCLI([]string{"token", "verify", "--token", jwtStr, "--json"}, strings.NewReader(""), &verifyOut, &verifyErr)
+	if code != ux.ExitPolicyDeny {
+		t.Fatalf("expected exit %d for revoked token, got %d (out=%q err=%q)", ux.ExitPolicyDeny, code, verifyOut.String(), verifyErr.String())
+	}
+	if !strings.Contains(verifyErr.String(), "CONJOINER_TOKEN_REVOKED") {
+		t.Fatalf("expected CONJOINER_TOKEN_REVOKED in stderr, got %q", verifyErr.String())
+	}
+}
+
+func TestTokenAttenuateZeroizesChildDPoPKey(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("CONJOINER_ROOT_KEY", "")
+	t.Setenv("CONJOINER_BROKER_PUBKEY", "")
+	t.Setenv("CONJOINER_REVOCATIONS_FILE", filepath.Join(home, ".conjoiner", "revocations.json"))
+
+	var issueOut, issueErr bytes.Buffer
+	if code := runCLI([]string{"token", "issue", "--scope", "fs:read:./src,fs:write:./src", "--ttl", "30s"}, strings.NewReader(""), &issueOut, &issueErr); code != ux.ExitOK {
+		t.Fatalf("token issue failed: code=%d err=%q", code, issueErr.String())
+	}
+
+	var attOut, attErr bytes.Buffer
+	code := runCLI([]string{"token", "attenuate", "--parent", "-", "--requested-scope", "fs:read:./src"}, strings.NewReader(issueOut.String()), &attOut, &attErr)
+	if code != ux.ExitOK {
+		t.Fatalf("token attenuate failed: code=%d err=%q", code, attErr.String())
+	}
+	var att map[string]any
+	if err := json.Unmarshal(attOut.Bytes(), &att); err != nil {
+		t.Fatalf("unmarshal attenuated output: %v", err)
+	}
+	if _, hasPriv := att["dpop_key"]; hasPriv {
+		t.Fatal("attenuate output must not expose ephemeral child dpop_key")
+	}
+	if tokStr, _ := att["access_token"].(string); tokStr == "" {
+		t.Fatal("expected non-empty attenuated access_token")
 	}
 }

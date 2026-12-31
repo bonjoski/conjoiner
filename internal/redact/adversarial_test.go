@@ -131,7 +131,7 @@ func TestAdversarial_ExpandedPatternsUnicodeAndSlidingWindow(t *testing.T) {
 // TestAdversarial_NilTokenMapFailsClosed verifies RedactWithTokenMap refuses a nil TokenMap.
 func TestAdversarial_NilTokenMapFailsClosed(t *testing.T) {
 	engine := NewEngine(DefaultConfig())
-	if _, err := engine.RedactWithTokenMap("AKIA" + "IOSFODNN7EXAMPLE", nil); err == nil {
+	if _, err := engine.RedactWithTokenMap("AKIA"+"IOSFODNN7EXAMPLE", nil); err == nil {
 		t.Fatal("expected RedactWithTokenMap(nil) to fail closed")
 	}
 }

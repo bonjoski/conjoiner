@@ -14,9 +14,9 @@ import (
 )
 
 const (
-	DefaultTaintShingleSize    = 8
-	DefaultEntropyThreshold    = 5.2
-	MinBytesForEntropyTest     = 24
+	DefaultTaintShingleSize = 8
+	DefaultEntropyThreshold = 5.2
+	MinBytesForEntropyTest  = 24
 )
 
 // TaintGate evaluates data flows between tools to prevent multi-step exfiltration.

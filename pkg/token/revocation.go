@@ -306,21 +306,7 @@ func PersistScopedRevocationToFile(filePath, target, sessionID string, expiresAt
 	revocationFileMu.Lock()
 	defer revocationFileMu.Unlock()
 
-	if lfi, err := os.Lstat(dir); err == nil && (lfi.Mode()&os.ModeSymlink != 0 || !lfi.IsDir()) {
-		return fmt.Errorf("refusing symlinked or non-directory revocations directory %s", dir)
-	}
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return err
-	}
-	dirInfo, err := os.Lstat(dir)
-	if err != nil {
-		return err
-	}
-	if dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
-		return fmt.Errorf("refusing symlinked or non-directory revocations directory %s", dir)
-	}
-
-	root, err := os.OpenRoot(dir)
+	root, err := openConfinedRevocationsRoot(dir)
 	if err != nil {
 		return err
 	}
@@ -362,11 +348,31 @@ func PersistScopedRevocationToFile(filePath, target, sessionID string, expiresAt
 		Reason:    reason,
 	})
 
+	return writeTempAndRenameRevocations(root, base, active)
+}
+
+func openConfinedRevocationsRoot(dir string) (*os.Root, error) {
+	if lfi, err := os.Lstat(dir); err == nil && (lfi.Mode()&os.ModeSymlink != 0 || !lfi.IsDir()) {
+		return nil, fmt.Errorf("refusing symlinked or non-directory revocations directory %s", dir)
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return nil, err
+	}
+	dirInfo, err := os.Lstat(dir)
+	if err != nil {
+		return nil, err
+	}
+	if dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
+		return nil, fmt.Errorf("refusing symlinked or non-directory revocations directory %s", dir)
+	}
+	return os.OpenRoot(dir)
+}
+
+func writeTempAndRenameRevocations(root *os.Root, base string, active []PersistentRevocationRecord) error {
 	out, err := json.MarshalIndent(active, "", "  ")
 	if err != nil {
 		return err
 	}
-
 	tmpSuffix, err := GenerateRandomJTI()
 	if err != nil {
 		return fmt.Errorf("failed generating temp revocations suffix: %w", err)

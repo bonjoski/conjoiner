@@ -410,106 +410,16 @@ func ValidateProofWithKeyResolver(
 	now time.Time,
 	resolver DPoPKeyResolver,
 ) (*DPoPPayload, *JWK, error) {
-	if len(proofJWT) > MaxDPoPHeaderBytes {
-		return nil, nil, fmt.Errorf("%w: got %d bytes", ErrDPoPProofTooLarge, len(proofJWT))
-	}
-	if strings.ContainsAny(proofJWT, "\r\n") {
-		return nil, nil, fmt.Errorf("%w: proof contains forbidden line breaks", ErrInvalidDPoPProof)
-	}
-
-	parts := strings.Split(proofJWT, ".")
-	if len(parts) != 3 {
-		return nil, nil, fmt.Errorf("%w: expected 3 dot-separated segments", ErrInvalidDPoPProof)
-	}
-
-	headerBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
+	parts, header, payloadBytes, sigBytes, err := decodeDPoPProofSegments(proofJWT)
 	if err != nil {
-		return nil, nil, fmt.Errorf("%w: invalid base64 header: %w", ErrInvalidDPoPProof, err)
+		return nil, nil, err
 	}
 
-	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
+	pubKey, resolvedJWK, err := resolveDPoPPublicKey(header, resolver)
 	if err != nil {
-		return nil, nil, fmt.Errorf("%w: invalid base64 payload: %w", ErrInvalidDPoPProof, err)
+		return nil, nil, err
 	}
 
-	sigBytes, err := base64.RawURLEncoding.DecodeString(parts[2])
-	if err != nil {
-		return nil, nil, fmt.Errorf("%w: invalid base64 signature: %w", ErrInvalidDPoPProof, err)
-	}
-	if len(sigBytes) != MLDSA87SignatureSize {
-		return nil, nil, fmt.Errorf("%w: invalid ML-DSA-87 signature length %d", ErrInvalidDPoPProof, len(sigBytes))
-	}
-
-	var header DPoPHeader
-	if err := json.Unmarshal(headerBytes, &header); err != nil {
-		return nil, nil, fmt.Errorf("%w: malformed header json: %w", ErrInvalidDPoPProof, err)
-	}
-
-	if header.Typ != "dpop+jwt" {
-		return nil, nil, fmt.Errorf("%w: got typ '%s', expected 'dpop+jwt'", ErrInvalidDPoPProof, header.Typ)
-	}
-
-	if header.Alg != MLDSA87Algorithm {
-		return nil, nil, fmt.Errorf("%w: got alg '%s'", ErrUnsupportedAlgorithm, header.Alg)
-	}
-
-	var (
-		pubKey      *mldsa.PublicKey
-		resolvedJWK JWK
-	)
-
-	if header.JWK != nil {
-		if header.JWK.Kty != "AKP" || header.JWK.Alg != MLDSA87Algorithm {
-			return nil, nil, fmt.Errorf("%w: got kty '%s' alg '%s'", ErrInvalidJWK, header.JWK.Kty, header.JWK.Alg)
-		}
-		if strings.ContainsAny(header.JWK.Pub, "\r\n") {
-			return nil, nil, fmt.Errorf("%w: public key contains line breaks", ErrInvalidJWK)
-		}
-		pubKeyBytes, err := base64.RawURLEncoding.DecodeString(header.JWK.Pub)
-		if err != nil || len(pubKeyBytes) != MLDSA87PublicKeySize {
-			return nil, nil, fmt.Errorf("%w: invalid ML-DSA-87 public key length %d", ErrInvalidJWK, len(pubKeyBytes))
-		}
-		pk, err := mldsa.NewPublicKey(mldsa.MLDSA87(), pubKeyBytes)
-		if err != nil {
-			return nil, nil, fmt.Errorf("%w: malformed ML-DSA-87 public key: %v", ErrInvalidJWK, err)
-		}
-		resolvedJWK = *header.JWK
-		if header.Kid != "" && subtle.ConstantTimeCompare([]byte(header.Kid), []byte(resolvedJWK.Thumbprint())) != 1 {
-			return nil, nil, fmt.Errorf("%w: header kid does not match embedded jwk thumbprint", ErrInvalidJWK)
-		}
-		pubKey = pk
-	} else if header.Kid != "" && resolver != nil {
-		pk, ok := resolver.ResolveDPoPKey(header.Kid)
-		if !ok {
-			return nil, nil, fmt.Errorf("%w: unknown compact dpop kid '%s'", ErrInvalidJWK, header.Kid)
-		}
-		if pk == nil {
-			return nil, nil, fmt.Errorf("%w: resolved nil public key for kid", ErrInvalidJWK)
-		}
-		if pk.Parameters() != mldsa.MLDSA87() {
-			return nil, nil, fmt.Errorf("%w: resolved key is not ML-DSA-87", ErrUnsupportedAlgorithm)
-		}
-		resolvedJWK = JWK{
-			Kty: "AKP",
-			Alg: MLDSA87Algorithm,
-			Pub: base64.RawURLEncoding.EncodeToString(pk.Bytes()),
-		}
-		if subtle.ConstantTimeCompare([]byte(header.Kid), []byte(resolvedJWK.Thumbprint())) != 1 {
-			return nil, nil, fmt.Errorf("%w: resolved key thumbprint mismatch", ErrInvalidJWK)
-		}
-		pubKey = pk
-	} else {
-		return nil, nil, fmt.Errorf("%w: missing jwk or resolvable kid", ErrInvalidJWK)
-	}
-
-	if pubKey == nil {
-		return nil, nil, ErrInvalidJWK
-	}
-	if pubKey.Parameters() != mldsa.MLDSA87() {
-		return nil, nil, ErrUnsupportedAlgorithm
-	}
-
-	// Verify cryptographic ML-DSA-87 signature
 	signingInput := parts[0] + "." + parts[1]
 	if err := mldsa.Verify(pubKey, []byte(signingInput), sigBytes, nil); err != nil {
 		return nil, nil, fmt.Errorf("%w: signature verification failed", ErrInvalidDPoPProof)
@@ -520,59 +430,140 @@ func ValidateProofWithKeyResolver(
 		return nil, nil, fmt.Errorf("%w: malformed payload json: %w", ErrInvalidDPoPProof, err)
 	}
 
-	if strings.TrimSpace(payload.JTI) == "" {
-		return nil, nil, fmt.Errorf("%w: missing jti claim", ErrInvalidDPoPProof)
+	if err := verifyDPoPPayloadClaims(&payload, expectedMethod, expectedURI, accessToken, expectedNonce, maxSkew, replayCache, now); err != nil {
+		return nil, nil, err
+	}
+	return &payload, &resolvedJWK, nil
+}
+
+func decodeDPoPProofSegments(proofJWT string) ([]string, DPoPHeader, []byte, []byte, error) {
+	if len(proofJWT) > MaxDPoPHeaderBytes {
+		return nil, DPoPHeader{}, nil, nil, fmt.Errorf("%w: got %d bytes", ErrDPoPProofTooLarge, len(proofJWT))
+	}
+	if strings.ContainsAny(proofJWT, "\r\n") {
+		return nil, DPoPHeader{}, nil, nil, fmt.Errorf("%w: proof contains forbidden line breaks", ErrInvalidDPoPProof)
+	}
+	parts := strings.Split(proofJWT, ".")
+	if len(parts) != 3 {
+		return nil, DPoPHeader{}, nil, nil, fmt.Errorf("%w: expected 3 dot-separated segments", ErrInvalidDPoPProof)
+	}
+	headerBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return nil, DPoPHeader{}, nil, nil, fmt.Errorf("%w: invalid base64 header: %w", ErrInvalidDPoPProof, err)
+	}
+	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return nil, DPoPHeader{}, nil, nil, fmt.Errorf("%w: invalid base64 payload: %w", ErrInvalidDPoPProof, err)
+	}
+	sigBytes, err := base64.RawURLEncoding.DecodeString(parts[2])
+	if err != nil {
+		return nil, DPoPHeader{}, nil, nil, fmt.Errorf("%w: invalid base64 signature: %w", ErrInvalidDPoPProof, err)
+	}
+	if len(sigBytes) != MLDSA87SignatureSize {
+		return nil, DPoPHeader{}, nil, nil, fmt.Errorf("%w: invalid ML-DSA-87 signature length %d", ErrInvalidDPoPProof, len(sigBytes))
 	}
 
-	// Verify timestamp and skew
+	var header DPoPHeader
+	if err := json.Unmarshal(headerBytes, &header); err != nil {
+		return nil, DPoPHeader{}, nil, nil, fmt.Errorf("%w: malformed header json: %w", ErrInvalidDPoPProof, err)
+	}
+	if header.Typ != "dpop+jwt" {
+		return nil, DPoPHeader{}, nil, nil, fmt.Errorf("%w: got typ '%s', expected 'dpop+jwt'", ErrInvalidDPoPProof, header.Typ)
+	}
+	if header.Alg != MLDSA87Algorithm {
+		return nil, DPoPHeader{}, nil, nil, fmt.Errorf("%w: got alg '%s'", ErrUnsupportedAlgorithm, header.Alg)
+	}
+	return parts, header, payloadBytes, sigBytes, nil
+}
+
+func resolveDPoPPublicKey(header DPoPHeader, resolver DPoPKeyResolver) (*mldsa.PublicKey, JWK, error) {
+	if header.JWK != nil {
+		if header.JWK.Kty != "AKP" || header.JWK.Alg != MLDSA87Algorithm {
+			return nil, JWK{}, fmt.Errorf("%w: got kty '%s' alg '%s'", ErrInvalidJWK, header.JWK.Kty, header.JWK.Alg)
+		}
+		if strings.ContainsAny(header.JWK.Pub, "\r\n") {
+			return nil, JWK{}, fmt.Errorf("%w: public key contains line breaks", ErrInvalidJWK)
+		}
+		pubKeyBytes, err := base64.RawURLEncoding.DecodeString(header.JWK.Pub)
+		if err != nil || len(pubKeyBytes) != MLDSA87PublicKeySize {
+			return nil, JWK{}, fmt.Errorf("%w: invalid ML-DSA-87 public key length %d", ErrInvalidJWK, len(pubKeyBytes))
+		}
+		pk, err := mldsa.NewPublicKey(mldsa.MLDSA87(), pubKeyBytes)
+		if err != nil {
+			return nil, JWK{}, fmt.Errorf("%w: malformed ML-DSA-87 public key: %w", ErrInvalidJWK, err)
+		}
+		resolvedJWK := *header.JWK
+		if header.Kid != "" && subtle.ConstantTimeCompare([]byte(header.Kid), []byte(resolvedJWK.Thumbprint())) != 1 {
+			return nil, JWK{}, fmt.Errorf("%w: header kid does not match embedded jwk thumbprint", ErrInvalidJWK)
+		}
+		return pk, resolvedJWK, nil
+	}
+
+	if header.Kid != "" && resolver != nil {
+		pk, ok := resolver.ResolveDPoPKey(header.Kid)
+		if !ok {
+			return nil, JWK{}, fmt.Errorf("%w: unknown compact dpop kid '%s'", ErrInvalidJWK, header.Kid)
+		}
+		if pk == nil {
+			return nil, JWK{}, fmt.Errorf("%w: resolved nil public key for kid", ErrInvalidJWK)
+		}
+		if pk.Parameters() != mldsa.MLDSA87() {
+			return nil, JWK{}, fmt.Errorf("%w: resolved key is not ML-DSA-87", ErrUnsupportedAlgorithm)
+		}
+		resolvedJWK := JWK{
+			Kty: "AKP",
+			Alg: MLDSA87Algorithm,
+			Pub: base64.RawURLEncoding.EncodeToString(pk.Bytes()),
+		}
+		if subtle.ConstantTimeCompare([]byte(header.Kid), []byte(resolvedJWK.Thumbprint())) != 1 {
+			return nil, JWK{}, fmt.Errorf("%w: resolved key thumbprint mismatch", ErrInvalidJWK)
+		}
+		return pk, resolvedJWK, nil
+	}
+
+	return nil, JWK{}, fmt.Errorf("%w: missing jwk or resolvable kid", ErrInvalidJWK)
+}
+
+func verifyDPoPPayloadClaims(payload *DPoPPayload, expectedMethod, expectedURI, accessToken, expectedNonce string, maxSkew time.Duration, replayCache ReplayCache, now time.Time) error {
+	if strings.TrimSpace(payload.JTI) == "" {
+		return fmt.Errorf("%w: missing jti claim", ErrInvalidDPoPProof)
+	}
 	proofTime := time.Unix(payload.IAT, 0).UTC()
 	diff := now.Sub(proofTime)
 	if diff < 0 {
 		diff = -diff
 	}
 	if diff > maxSkew {
-		return nil, nil, fmt.Errorf("%w: proof time %s differs from now %s by %v (max allowed: %v)",
+		return fmt.Errorf("%w: proof time %s differs from now %s by %v (max allowed: %v)",
 			ErrDPoPProofExpired, proofTime, now.UTC(), diff, maxSkew)
 	}
-
-	// Verify HTM (method)
 	if expectedMethod != "" && !strings.EqualFold(payload.HTM, expectedMethod) {
-		return nil, nil, fmt.Errorf("%w: got '%s', expected '%s'", ErrMethodMismatch, payload.HTM, expectedMethod)
+		return fmt.Errorf("%w: got '%s', expected '%s'", ErrMethodMismatch, payload.HTM, expectedMethod)
 	}
-
-	// Verify HTU (URI) - always require non-empty HTU and match against expectedURI
 	if strings.TrimSpace(payload.HTU) == "" || expectedURI == "" || payload.HTU != expectedURI {
-		return nil, nil, fmt.Errorf("%w: got '%s', expected '%s'", ErrURIMismatch, payload.HTU, expectedURI)
+		return fmt.Errorf("%w: got '%s', expected '%s'", ErrURIMismatch, payload.HTU, expectedURI)
 	}
-
-	// Verify ATH if access token is present
 	if accessToken != "" {
 		expectedATH := ComputeATH(accessToken)
 		if subtle.ConstantTimeCompare([]byte(payload.ATH), []byte(expectedATH)) != 1 {
-			return nil, nil, fmt.Errorf("%w: got '%s', expected '%s'", ErrATHMismatch, payload.ATH, expectedATH)
+			return fmt.Errorf("%w: got '%s', expected '%s'", ErrATHMismatch, payload.ATH, expectedATH)
 		}
 	}
-
-	// Verify Nonce if expectedNonce is configured
 	if expectedNonce != "" {
 		if payload.Nonce == "" {
-			return nil, nil, ErrDPoPNonceRequired
+			return ErrDPoPNonceRequired
 		}
 		if subtle.ConstantTimeCompare([]byte(payload.Nonce), []byte(expectedNonce)) != 1 {
-			return nil, nil, ErrDPoPNonceMismatch
+			return ErrDPoPNonceMismatch
 		}
 	}
-
-	// Record JTI in ReplayCache to prevent replay within skew window
 	if replayCache != nil {
-		expiresAt := now.Add(maxSkew * 2)
-		if err := replayCache.CheckAndSet(payload.JTI, expiresAt); err != nil {
+		if err := replayCache.CheckAndSet(payload.JTI, now.Add(maxSkew*2)); err != nil {
 			if errors.Is(err, ErrReplayDetected) {
-				return nil, nil, fmt.Errorf("%w: %s", ErrDPoPProofReplayed, payload.JTI)
+				return fmt.Errorf("%w: %s", ErrDPoPProofReplayed, payload.JTI)
 			}
-			return nil, nil, err
+			return err
 		}
 	}
-
-	return &payload, &resolvedJWK, nil
+	return nil
 }

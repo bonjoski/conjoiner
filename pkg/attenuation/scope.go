@@ -118,10 +118,10 @@ func isValidResourceWildcard(resource string, fsMode bool) bool {
 
 // Covers returns true if this parent scope (s) authoritatively permits the child scope (other).
 // A child scope is covered if and only if:
-// 1. Neither scope contains NUL bytes or `..` traversal segments, AND
-// 2. Parent is wildcard "*", OR
-// 3. Domain matches (or parent domain is "*"), AND Action matches (or parent action is "*"), AND
-//    Resource satisfies monotonic path containment or segment-boundary wildcard semantics (never expanding a non-wildcard parent into a wildcard child).
+//  1. Neither scope contains NUL bytes or `..` traversal segments, AND
+//  2. Parent is wildcard "*", OR
+//  3. Domain matches (or parent domain is "*"), AND Action matches (or parent action is "*"), AND
+//     Resource satisfies monotonic path containment or segment-boundary wildcard semantics (never expanding a non-wildcard parent into a wildcard child).
 func (s Scope) Covers(other Scope) bool {
 	if containsNULScope(s) || containsNULScope(other) {
 		return false
@@ -173,76 +173,79 @@ func (s Scope) Covers(other Scope) bool {
 		return s.Resource == "" && other.Resource == ""
 	}
 
-	// Filesystem containment ("fs" or "file")
 	if fsMode {
-		if other.Resource == "*" {
-			return false
-		}
-		parentHasSlashStar := strings.HasSuffix(s.Resource, "/*")
-		childHasSlashStar := strings.HasSuffix(other.Resource, "/*")
-		if childHasSlashStar && !parentHasSlashStar {
-			return false
-		}
+		return coversFilesystemResource(s.Resource, other.Resource)
+	}
+	if strings.HasSuffix(s.Resource, ":*") || strings.HasSuffix(s.Resource, "/*") {
+		return coversWildcardSuffix(s.Resource, other.Resource)
+	}
+	return s.Resource == other.Resource
+}
 
-		rawParent := s.Resource
-		if parentHasSlashStar {
-			rawParent = strings.TrimSuffix(s.Resource, "/*")
-			if rawParent == "" {
-				rawParent = "/"
-			}
-		}
-		rawChild := other.Resource
-		if childHasSlashStar {
-			rawChild = strings.TrimSuffix(other.Resource, "/*")
-			if rawChild == "" {
-				rawChild = "/"
-			}
-		}
+func coversFilesystemResource(parentRes, childRes string) bool {
+	if childRes == "*" {
+		return false
+	}
+	parentHasSlashStar := strings.HasSuffix(parentRes, "/*")
+	childHasSlashStar := strings.HasSuffix(childRes, "/*")
+	if childHasSlashStar && !parentHasSlashStar {
+		return false
+	}
 
-		absParent, err := filepath.Abs(filepath.Clean(rawParent))
-		if err != nil {
-			return false
+	rawParent := parentRes
+	if parentHasSlashStar {
+		rawParent = strings.TrimSuffix(parentRes, "/*")
+		if rawParent == "" {
+			rawParent = "/"
 		}
-		absChild, err := filepath.Abs(filepath.Clean(rawChild))
-		if err != nil {
-			return false
+	}
+	rawChild := childRes
+	if childHasSlashStar {
+		rawChild = strings.TrimSuffix(childRes, "/*")
+		if rawChild == "" {
+			rawChild = "/"
 		}
+	}
 
-		rel, err := filepath.Rel(absParent, absChild)
-		if err != nil {
-			return false
-		}
-		if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			return false
-		}
-		if rel == "." {
-			return parentHasSlashStar == childHasSlashStar
-		}
+	absParent, err := filepath.Abs(filepath.Clean(rawParent))
+	if err != nil {
+		return false
+	}
+	absChild, err := filepath.Abs(filepath.Clean(rawChild))
+	if err != nil {
+		return false
+	}
+	rel, err := filepath.Rel(absParent, absChild)
+	if err != nil {
+		return false
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false
+	}
+	if rel == "." {
+		return parentHasSlashStar == childHasSlashStar
+	}
+	return true
+}
+
+func coversWildcardSuffix(parentRes, childRes string) bool {
+	if childRes == "*" {
+		return false
+	}
+	sep := parentRes[len(parentRes)-2]
+	base := parentRes[:len(parentRes)-2]
+	if base == "" {
+		return false
+	}
+	if childRes == parentRes {
 		return true
 	}
-
-	// Non-filesystem segment-boundary wildcard matching (":*" or "/*")
-	if strings.HasSuffix(s.Resource, ":*") || strings.HasSuffix(s.Resource, "/*") {
-		if other.Resource == "*" {
-			return false
-		}
-		sep := s.Resource[len(s.Resource)-2]
-		base := s.Resource[:len(s.Resource)-2]
-		if base == "" {
-			return false
-		}
-		if other.Resource == s.Resource {
-			return true
-		}
-		target := other.Resource
-		if strings.HasSuffix(target, ":*") || strings.HasSuffix(target, "/*") {
-			target = target[:len(target)-2]
-		}
-		prefix := base + string(sep)
-		return strings.HasPrefix(target, prefix) && len(target) > len(prefix)
+	target := childRes
+	if strings.HasSuffix(target, ":*") || strings.HasSuffix(target, "/*") {
+		target = target[:len(target)-2]
 	}
-
-	return s.Resource == other.Resource
+	prefix := base + string(sep)
+	return strings.HasPrefix(target, prefix) && len(target) > len(prefix)
 }
 
 // ScopeSet represents an immutable, deduplicated collection of scopes.

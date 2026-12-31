@@ -79,10 +79,28 @@ func LoadCanaryGuard(manifestPath, argusSocketPath string) (*CanaryGuard, error)
 		return nil, nil
 	}
 
+	raw, err := readCanaryManifestBytes(cleaned)
+	if err != nil {
+		return nil, err
+	}
+
+	var manifest airlockCanaryManifest
+	if err := json.Unmarshal(raw, &manifest); err != nil {
+		return nil, fmt.Errorf("mcp: invalid canary manifest JSON: %w", err)
+	}
+
+	return &CanaryGuard{
+		patterns:        compileCanaryPatterns(manifest),
+		manifestPID:     manifest.PID,
+		argusSocketPath: strings.TrimSpace(argusSocketPath),
+	}, nil
+}
+
+func readCanaryManifestBytes(cleaned string) ([]byte, error) {
 	dir := filepath.Dir(cleaned)
 	base := filepath.Base(cleaned)
 	if base == "" || base == "." || base == ".." {
-		return nil, fmt.Errorf("mcp: invalid canary manifest path %q", manifestPath)
+		return nil, fmt.Errorf("mcp: invalid canary manifest path %q", cleaned)
 	}
 
 	dirInfo, err := os.Lstat(dir)
@@ -128,12 +146,10 @@ func LoadCanaryGuard(manifestPath, argusSocketPath string) (*CanaryGuard, error)
 	if int64(len(raw)) > maxCanaryManifestBytes {
 		return nil, fmt.Errorf("mcp: canary manifest exceeds %d bytes", maxCanaryManifestBytes)
 	}
+	return raw, nil
+}
 
-	var manifest airlockCanaryManifest
-	if err := json.Unmarshal(raw, &manifest); err != nil {
-		return nil, fmt.Errorf("mcp: invalid canary manifest JSON: %w", err)
-	}
-
+func compileCanaryPatterns(manifest airlockCanaryManifest) []canaryPattern {
 	patterns := make([]canaryPattern, 0, len(manifest.Canaries)*6)
 	seen := make(map[string]bool, len(manifest.Canaries)*6)
 	add := func(d airlockCanaryDescriptor, enc, needle string) {
@@ -176,12 +192,7 @@ func LoadCanaryGuard(manifestPath, argusSocketPath string) (*CanaryGuard, error)
 			add(c, "url", urlEsc)
 		}
 	}
-
-	return &CanaryGuard{
-		patterns:        patterns,
-		manifestPID:     manifest.PID,
-		argusSocketPath: strings.TrimSpace(argusSocketPath),
-	}, nil
+	return patterns
 }
 
 // Match scans payload lock-free against precomputed canary patterns.

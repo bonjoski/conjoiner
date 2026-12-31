@@ -1,4 +1,4 @@
-package main
+package cli
 
 import (
 	"bytes"
@@ -170,5 +170,30 @@ func TestCLI_MCPPinAndOAuthCheck(t *testing.T) {
 	}, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_file","arguments":{}}}`+"\n"), &autoOut, &autoErr)
 	if code != ux.ExitOK {
 		t.Fatalf("expected mcp shim to auto-detect single-server pin store without --server-id, got code=%d err=%q", code, autoErr.String())
+	}
+}
+
+func TestMCPPinRejectsSymlinkManifest(t *testing.T) {
+	tmp := t.TempDir()
+	realManifest := filepath.Join(tmp, "real_tools.json")
+	if err := os.WriteFile(realManifest, []byte(`{"tools":[{"name":"read_file","description":"Read file"}]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	symManifest := filepath.Join(tmp, "sym_tools.json")
+	if err := os.Symlink(realManifest, symManifest); err != nil {
+		t.Skipf("symlinks unsupported: %v", err)
+	}
+
+	var out, errBuf bytes.Buffer
+	code := runCLI([]string{
+		"mcp", "pin",
+		"--manifest", symManifest,
+		"--server-id", "fs-local",
+	}, strings.NewReader(""), &out, &errBuf)
+	if code != ux.ExitGeneralErr {
+		t.Fatalf("expected exit %d for symlink manifest, got %d (out=%q err=%q)", ux.ExitGeneralErr, code, out.String(), errBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "symlinked") {
+		t.Fatalf("expected symlink rejection error, got %q", errBuf.String())
 	}
 }

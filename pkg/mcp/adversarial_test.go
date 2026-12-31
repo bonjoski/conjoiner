@@ -740,3 +740,21 @@ func TestMCPFixForward_BlocksPromptInjectionAndANSI(t *testing.T) {
 	}
 }
 
+func TestTransportShimRunJoinsStderrCopy(t *testing.T) {
+	shim, err := NewTransportShim(Config{
+		TargetCommand: "/bin/sh",
+		TargetArgs:    []string{"-c", "echo shim-stderr-line >&2"},
+		AllowedScopes: []string{"tool:exec:ok"},
+	})
+	if err != nil {
+		t.Fatalf("NewTransportShim: %v", err)
+	}
+
+	var clientOut, clientErr bytes.Buffer
+	if err := shim.Run(context.Background(), strings.NewReader(""), &clientOut, &clientErr); err != nil {
+		t.Fatalf("shim.Run: %v", err)
+	}
+	if !strings.Contains(clientErr.String(), "shim-stderr-line") {
+		t.Fatalf("expected child stderr output to be flushed before Run returned, got %q", clientErr.String())
+	}
+}

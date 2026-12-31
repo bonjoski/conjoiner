@@ -167,8 +167,8 @@ func IsStateMutating(s Scope) bool {
 // 1. If reqScope is covered by ForbiddenMutations, ErrScopeForbidden is returned.
 // 2. EffectiveScope = (ParentScope ∩ PermittedScopes) \ ForbiddenMutations.
 // 3. If reqScope is NOT covered by EffectiveScope:
-//    - If reqScope is a state-mutating operation, ErrOperationNotPermitted is returned.
-//    - Otherwise, ErrScopeForbidden is returned.
+//   - If reqScope is a state-mutating operation, ErrOperationNotPermitted is returned.
+//   - Otherwise, ErrScopeForbidden is returned.
 func (wm *WorkflowManifest) AuthorizeOperation(parent ScopeSet, reqScope Scope) error {
 	// 1. Explicit forbidden mutation check
 	if len(wm.ForbiddenMutations) > 0 {

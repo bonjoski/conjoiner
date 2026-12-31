@@ -142,183 +142,27 @@ func (g *Gateway) Execute(ctx context.Context, req ToolInvocationRequest) (*Tool
 
 	now := time.Now().UTC()
 
-	// 1. Validate Token signature and 30s TTL expiry
-	tok, err := token.ParseAndVerifyToken(req.Token, g.brokerPubKey, now)
+	tok, sessionID, dpopSig, err := g.verifyInvocationTokenAndDPoP(req, now)
 	if err != nil {
-		return nil, fmt.Errorf("token verification failed: %w", err)
+		return nil, err
 	}
-
-	// 1.5. Validate Token/Session revocation status (fail-closed against spray velocity attacks)
-	if g.revocationStore != nil && g.revocationStore.IsRevoked(tok.JTI, tok.SessionID, tok.Subject) {
-		return nil, ErrTokenRevoked
-	}
-
-	// CNJ-06: Bind audit SessionID strictly to authenticated signed token claims (sid -> sub -> jti)
-	// rather than trusting unauthenticated req.SessionID or headers.
-	sessionID := strings.TrimSpace(tok.SessionID)
-	if sessionID == "" {
-		sessionID = strings.TrimSpace(tok.Subject)
-	}
-	if sessionID == "" {
-		sessionID = strings.TrimSpace(tok.JTI)
-	}
-	sessionID = ledger.SanitizeSessionID(sessionID)
-
-	// Validate Session-Bound Nonce if provided or strictly required
-	nonce := strings.TrimSpace(req.Nonce)
-	if nonce == "" && req.Headers != nil {
-		if hNonce := req.Headers["DPoP-Nonce"]; hNonce != "" {
-			nonce = strings.TrimSpace(hNonce)
-		} else if hNonce := req.Headers["X-Session-Nonce"]; hNonce != "" {
-			nonce = strings.TrimSpace(hNonce)
-		}
-	}
-
-	if g.requireSessionNonce && nonce == "" {
-		return nil, fmt.Errorf("session-bound nonce is required for tool invocation: %w", token.ErrMissingSessionNonce)
-	}
-
-	if nonce != "" {
-		if g.nonceTracker != nil {
-			if err := g.nonceTracker.ValidateAndConsume(sessionID, nonce); err != nil {
-				return nil, fmt.Errorf("session-bound nonce validation failed: %w", err)
-			}
-		}
-	}
-
-	// 2. Validate DPoP Proof (full JWK or kid-compact)
-	// The proof must bind to action "EXEC" and target URI "tool://<toolName>"
-	expectedURI := fmt.Sprintf("tool://%s", req.ToolName)
-	var dpopJWK *token.JWK
-	_, dpopJWK, err = token.ValidateProofWithKeyResolver(
-		req.DPoPProof,
-		"EXEC",
-		expectedURI,
-		req.Token, // Validates SHA-512 ath hash against presented token
-		nonce,
-		30*time.Second,
-		g.replayCache,
-		now,
-		g.dpopKeyResolver,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("dpop proof validation failed: %w", err)
-	}
-
-	// 3. Verify DPoP Key Binding (RFC 9449: token cnf.jkt == proof JWK thumbprint)
-	dpopThumbprint := dpopJWK.Thumbprint()
-	if !tok.VerifyDPoPBinding(dpopThumbprint) {
-		return nil, token.ErrDPoPBindingMismatch
-	}
-
-	// Extract Mandate signature and DPoP signature from tokens
 	mandateSig := extractJWTSignature(req.Token)
-	dpopSig := extractJWTSignature(req.DPoPProof)
 
-	// 3.5. Evaluate Workflow-Bound Scope Attenuation & Mutating Action Gating
-	activeManifest := req.WorkflowManifest
-	if activeManifest == nil {
-		activeManifest = g.workflowManifest
-	}
-	if activeManifest != nil {
-		tokenScopes, sErr := tok.ScopeSet()
-		if sErr != nil {
-			return nil, fmt.Errorf("failed parsing token scopes for workflow attenuation: %w", sErr)
-		}
-
-		candidateScopes := extractGatewayCandidateScopes(req)
-		var authErr error
-		hasMutatingScope := false
-
-		for _, cand := range candidateScopes {
-			if attenuation.IsStateMutating(cand) {
-				hasMutatingScope = true
-				if err := activeManifest.AuthorizeOperation(tokenScopes, cand); err != nil {
-					authErr = err
-					break
-				}
-			}
-		}
-
-		if !hasMutatingScope && len(candidateScopes) > 0 {
-			authorized := false
-			for _, cand := range candidateScopes {
-				if err := activeManifest.AuthorizeOperation(tokenScopes, cand); err == nil {
-					authorized = true
-					break
-				} else {
-					authErr = err
-				}
-			}
-			if authorized {
-				authErr = nil
-			}
-		}
-
-		if authErr != nil {
-			intent := ledger.IntentRecord{
-				SessionID:        sessionID,
-				AgentIdentity:    tok.Subject,
-				ToolName:         req.ToolName,
-				Action:           req.Action,
-				Resource:         req.Resource,
-				Arguments:        req.Arguments,
-				MandateSignature: mandateSig,
-				DPoPSignature:    dpopSig,
-				Verdict:          ledger.VerdictDenyScope,
-				RejectionReason:  authErr.Error(),
-			}
-			crp, _ := g.ledger.RecordRejection(ctx, intent)
-			return nil, &ledger.RejectionError{
-				Proof: crp,
-				Err:   authErr,
-			}
-		}
+	if aErr := g.authorizeWorkflowManifest(ctx, req, tok, sessionID, mandateSig, dpopSig); aErr != nil {
+		return nil, aErr
 	}
 
-	// 4. Deterministic Policy Evaluation
 	execCtx := ExecutionContext{
 		ToolName:  req.ToolName,
 		Action:    req.Action,
 		Resource:  req.Resource,
 		Arguments: req.Arguments,
 	}
-
-	policyErr := g.policyEngine.Evaluate(ctx, tok, execCtx)
-	if policyErr != nil {
-		// Policy evaluation failed: determine verdict and record CryptographicRejectionProof (CRP)
-		verdict := ledger.VerdictDenyDrift
-		if errors.Is(policyErr, ErrScopeInsufficient) {
-			verdict = ledger.VerdictDenyScope
-		}
-
-		intent := ledger.IntentRecord{
-			SessionID:        sessionID,
-			AgentIdentity:    tok.Subject,
-			ToolName:         req.ToolName,
-			Action:           req.Action,
-			Resource:         req.Resource,
-			Arguments:        req.Arguments,
-			MandateSignature: mandateSig,
-			DPoPSignature:    dpopSig,
-			Verdict:          verdict,
-			RejectionReason:  policyErr.Error(),
-		}
-
-		crp, recordErr := g.ledger.RecordRejection(ctx, intent)
-		if recordErr != nil {
-			return nil, fmt.Errorf("policy evaluation rejected (%v) and ledger recording failed: %w", policyErr, recordErr)
-		}
-
-		// Fail closed before tool execution, returning RejectionError wrapping the original policy error
-		return nil, &ledger.RejectionError{
-			Proof: crp,
-			Err:   fmt.Errorf("policy evaluation rejected: %w", policyErr),
-		}
+	if pErr := g.evaluatePolicyWithRejection(ctx, tok, execCtx, req, sessionID, mandateSig, dpopSig); pErr != nil {
+		return nil, pErr
 	}
 
-	// 5. Policy passed: record evaluated intent and ALLOW verdict into ledger (SignedIntentReceipt)
-	intent := ledger.IntentRecord{
+	receipt, err := g.ledger.Record(ctx, ledger.IntentRecord{
 		SessionID:        sessionID,
 		AgentIdentity:    tok.Subject,
 		ToolName:         req.ToolName,
@@ -328,39 +172,154 @@ func (g *Gateway) Execute(ctx context.Context, req ToolInvocationRequest) (*Tool
 		MandateSignature: mandateSig,
 		DPoPSignature:    dpopSig,
 		Verdict:          ledger.VerdictAllow,
-	}
-
-	receipt, err := g.ledger.Record(ctx, intent)
+	})
 	if err != nil {
 		return nil, fmt.Errorf("failed recording intent receipt in ledger: %w", err)
 	}
 
-	// 6. Atomic Tool Execution (TOCTOU race free)
 	result, err := g.executor.Execute(ctx, execCtx)
 	if err != nil {
 		return nil, fmt.Errorf("tool execution failed: %w", err)
 	}
+	return buildInvocationResponse(execID, tok, req, result, receipt), nil
+}
 
+func (g *Gateway) verifyInvocationTokenAndDPoP(req ToolInvocationRequest, now time.Time) (*token.TaskToken, string, string, error) {
+	tok, err := token.ParseAndVerifyToken(req.Token, g.brokerPubKey, now)
+	if err != nil {
+		return nil, "", "", fmt.Errorf("token verification failed: %w", err)
+	}
+	if g.revocationStore != nil && g.revocationStore.IsRevoked(tok.JTI, tok.SessionID, tok.Subject) {
+		return nil, "", "", ErrTokenRevoked
+	}
+
+	// CNJ-06: Bind audit SessionID strictly to authenticated signed token claims (sid -> sub -> jti).
+	sessionID := strings.TrimSpace(tok.SessionID)
+	if sessionID == "" {
+		sessionID = strings.TrimSpace(tok.Subject)
+	}
+	if sessionID == "" {
+		sessionID = strings.TrimSpace(tok.JTI)
+	}
+	sessionID = ledger.SanitizeSessionID(sessionID)
+
+	nonce := strings.TrimSpace(req.Nonce)
+	if nonce == "" && req.Headers != nil {
+		if hNonce := req.Headers["DPoP-Nonce"]; hNonce != "" {
+			nonce = strings.TrimSpace(hNonce)
+		} else if hNonce := req.Headers["X-Session-Nonce"]; hNonce != "" {
+			nonce = strings.TrimSpace(hNonce)
+		}
+	}
+	if g.requireSessionNonce && nonce == "" {
+		return nil, "", "", fmt.Errorf("session-bound nonce is required for tool invocation: %w", token.ErrMissingSessionNonce)
+	}
+	if nonce != "" && g.nonceTracker != nil {
+		if nErr := g.nonceTracker.ValidateAndConsume(sessionID, nonce); nErr != nil {
+			return nil, "", "", fmt.Errorf("session-bound nonce validation failed: %w", nErr)
+		}
+	}
+
+	expectedURI := fmt.Sprintf("tool://%s", req.ToolName)
+	_, dpopJWK, err := token.ValidateProofWithKeyResolver(
+		req.DPoPProof, "EXEC", expectedURI, req.Token, nonce,
+		30*time.Second, g.replayCache, now, g.dpopKeyResolver,
+	)
+	if err != nil {
+		return nil, "", "", fmt.Errorf("dpop proof validation failed: %w", err)
+	}
+	if !tok.VerifyDPoPBinding(dpopJWK.Thumbprint()) {
+		return nil, "", "", token.ErrDPoPBindingMismatch
+	}
+	return tok, sessionID, extractJWTSignature(req.DPoPProof), nil
+}
+
+func (g *Gateway) authorizeWorkflowManifest(ctx context.Context, req ToolInvocationRequest, tok *token.TaskToken, sessionID, mandateSig, dpopSig string) error {
+	activeManifest := req.WorkflowManifest
+	if activeManifest == nil {
+		activeManifest = g.workflowManifest
+	}
+	if activeManifest == nil {
+		return nil
+	}
+	tokenScopes, err := tok.ScopeSet()
+	if err != nil {
+		return fmt.Errorf("failed parsing token scopes for workflow attenuation: %w", err)
+	}
+
+	candidateScopes := extractGatewayCandidateScopes(req)
+	var authErr error
+	hasMutating := false
+	for _, cand := range candidateScopes {
+		if attenuation.IsStateMutating(cand) {
+			hasMutating = true
+			if err := activeManifest.AuthorizeOperation(tokenScopes, cand); err != nil {
+				authErr = err
+				break
+			}
+		}
+	}
+	if !hasMutating && len(candidateScopes) > 0 {
+		for _, cand := range candidateScopes {
+			if err := activeManifest.AuthorizeOperation(tokenScopes, cand); err == nil {
+				authErr = nil
+				break
+			} else {
+				authErr = err
+			}
+		}
+	}
+	if authErr == nil {
+		return nil
+	}
+
+	crp, _ := g.ledger.RecordRejection(ctx, ledger.IntentRecord{
+		SessionID: sessionID, AgentIdentity: tok.Subject,
+		ToolName: req.ToolName, Action: req.Action, Resource: req.Resource, Arguments: req.Arguments,
+		MandateSignature: mandateSig, DPoPSignature: dpopSig,
+		Verdict: ledger.VerdictDenyScope, RejectionReason: authErr.Error(),
+	})
+	return &ledger.RejectionError{Proof: crp, Err: authErr}
+}
+
+func (g *Gateway) evaluatePolicyWithRejection(ctx context.Context, tok *token.TaskToken, execCtx ExecutionContext, req ToolInvocationRequest, sessionID, mandateSig, dpopSig string) error {
+	policyErr := g.policyEngine.Evaluate(ctx, tok, execCtx)
+	if policyErr == nil {
+		return nil
+	}
+	verdict := ledger.VerdictDenyDrift
+	if errors.Is(policyErr, ErrScopeInsufficient) {
+		verdict = ledger.VerdictDenyScope
+	}
+	crp, recordErr := g.ledger.RecordRejection(ctx, ledger.IntentRecord{
+		SessionID: sessionID, AgentIdentity: tok.Subject,
+		ToolName: req.ToolName, Action: req.Action, Resource: req.Resource, Arguments: req.Arguments,
+		MandateSignature: mandateSig, DPoPSignature: dpopSig,
+		Verdict: verdict, RejectionReason: policyErr.Error(),
+	})
+	if recordErr != nil {
+		return fmt.Errorf("policy evaluation rejected (%w) and ledger recording failed: %w", policyErr, recordErr)
+	}
+	return &ledger.RejectionError{Proof: crp, Err: fmt.Errorf("policy evaluation rejected: %w", policyErr)}
+}
+
+func buildInvocationResponse(execID string, tok *token.TaskToken, req ToolInvocationRequest, result *ExecutionResult, receipt *ledger.SignedIntentReceipt) *ToolInvocationResponse {
 	correlationJTI := tok.JTI
 	if req.Headers != nil && strings.TrimSpace(req.Headers["X-Correlation-JTI"]) != "" {
 		correlationJTI = strings.TrimSpace(req.Headers["X-Correlation-JTI"])
 	}
-
 	respHeaders := make(map[string]string)
-	if req.Headers != nil {
-		for k, v := range req.Headers {
-			respHeaders[k] = v
-		}
+	for k, v := range req.Headers {
+		respHeaders[k] = v
 	}
 	respHeaders["X-Correlation-JTI"] = correlationJTI
-
 	return &ToolInvocationResponse{
 		ExecutionID:    execID,
 		Result:         result,
 		Receipt:        receipt,
 		Headers:        respHeaders,
 		CorrelationJTI: correlationJTI,
-	}, nil
+	}
 }
 
 func extractJWTSignature(jwtStr string) string {
@@ -427,4 +386,3 @@ func extractGatewayCandidateScopes(req ToolInvocationRequest) []attenuation.Scop
 
 	return scopes
 }
-

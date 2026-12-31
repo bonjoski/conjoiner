@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -55,11 +56,11 @@ func WithTimeout(d time.Duration) Option {
 
 // EgressGuardTransport implements http.RoundTripper with strict SSRF and DNS Rebinding protections.
 type EgressGuardTransport struct {
-	Dialer         *net.Dialer
-	Resolver       Resolver
-	BlockedRanges  BlockedSubnets
-	EnforceTLSOnly bool
-	Timeout        time.Duration
+	Dialer          *net.Dialer
+	Resolver        Resolver
+	BlockedRanges   BlockedSubnets
+	EnforceTLSOnly  bool
+	Timeout         time.Duration
 	TLSClientConfig *tls.Config
 }
 
@@ -70,10 +71,10 @@ func NewEgressGuardTransport(opts ...Option) *EgressGuardTransport {
 			Timeout:   10 * time.Second,
 			KeepAlive: 30 * time.Second,
 		},
-		Resolver:        net.DefaultResolver,
-		BlockedRanges:   NewDefaultBlockedSubnets(),
-		EnforceTLSOnly:  false,
-		Timeout:         15 * time.Second,
+		Resolver:       net.DefaultResolver,
+		BlockedRanges:  NewDefaultBlockedSubnets(),
+		EnforceTLSOnly: false,
+		Timeout:        15 * time.Second,
 		TLSClientConfig: &tls.Config{
 			MinVersion:       tls.VersionTLS13,
 			CurvePreferences: []tls.CurveID{tls.SecP384r1MLKEM1024, tls.MLKEM1024},
@@ -118,40 +119,11 @@ func (t *EgressGuardTransport) RoundTrip(req *http.Request) (*http.Response, err
 		req = req.WithContext(ctx)
 	}
 
-	var targetIPs []net.IP
-
-	// Check if the hostname is already an IP literal
-	if ip := net.ParseIP(hostname); ip != nil {
-		targetIPs = []net.IP{ip}
-	} else {
-		// Resolve hostname using the configured resolver
-		ips, err := t.Resolver.LookupIP(ctx, "ip", hostname)
-		if err != nil {
-			return nil, fmt.Errorf("DNS resolution failed for '%s': %w", hostname, err)
-		}
-		targetIPs = ips
+	pinnedIP, err := t.resolveAndVerifyTargetIP(ctx, targetURL, hostname)
+	if err != nil {
+		return nil, err
 	}
 
-	if len(targetIPs) == 0 {
-		return nil, ErrNoResolvableIP
-	}
-
-	// Fail-closed invariant: ALL resolved candidate IPs must pass the CIDR filter.
-	// If any resolved IP points to an internal/metadata address, reject the request entirely.
-	for _, ip := range targetIPs {
-		if blocked, reason := t.BlockedRanges.IsBlocked(ip); blocked {
-			return nil, &ErrSSRFDetected{
-				Target: targetURL.String(),
-				IP:     ip.String(),
-				Reason: reason,
-			}
-		}
-	}
-
-	// Select and pin the first validated IP
-	pinnedIP := targetIPs[0]
-
-	// Determine port
 	port := targetURL.Port()
 	if port == "" {
 		if scheme == "https" {
@@ -161,7 +133,37 @@ func (t *EgressGuardTransport) RoundTrip(req *http.Request) (*http.Response, err
 		}
 	}
 
-	// Clone TLS config to preserve SNI hostname verification
+	return t.buildPinnedHTTPTransport(hostname, pinnedIP, port).RoundTrip(req)
+}
+
+func (t *EgressGuardTransport) resolveAndVerifyTargetIP(ctx context.Context, targetURL *url.URL, hostname string) (net.IP, error) {
+	var targetIPs []net.IP
+	if ip := net.ParseIP(hostname); ip != nil {
+		targetIPs = []net.IP{ip}
+	} else {
+		ips, err := t.Resolver.LookupIP(ctx, "ip", hostname)
+		if err != nil {
+			return nil, fmt.Errorf("DNS resolution failed for '%s': %w", hostname, err)
+		}
+		targetIPs = ips
+	}
+	if len(targetIPs) == 0 {
+		return nil, ErrNoResolvableIP
+	}
+	// Fail-closed invariant: ALL resolved candidate IPs must pass the CIDR filter.
+	for _, ip := range targetIPs {
+		if blocked, reason := t.BlockedRanges.IsBlocked(ip); blocked {
+			return nil, &ErrSSRFDetected{
+				Target: targetURL.String(),
+				IP:     ip.String(),
+				Reason: reason,
+			}
+		}
+	}
+	return targetIPs[0], nil
+}
+
+func (t *EgressGuardTransport) buildPinnedHTTPTransport(hostname string, pinnedIP net.IP, port string) *http.Transport {
 	tlsConfig := t.TLSClientConfig
 	if tlsConfig == nil {
 		tlsConfig = &tls.Config{
@@ -174,12 +176,9 @@ func (t *EgressGuardTransport) RoundTrip(req *http.Request) (*http.Response, err
 	if tlsConfig.ServerName == "" && net.ParseIP(hostname) == nil {
 		tlsConfig.ServerName = hostname
 	}
-
-	// Construct an isolated transport that connects strictly to the pinned IP
-	pinnedTransport := &http.Transport{
+	return &http.Transport{
 		DialContext: func(dialCtx context.Context, network, _ string) (net.Conn, error) {
-			targetAddr := net.JoinHostPort(pinnedIP.String(), port)
-			return t.Dialer.DialContext(dialCtx, network, targetAddr)
+			return t.Dialer.DialContext(dialCtx, network, net.JoinHostPort(pinnedIP.String(), port))
 		},
 		TLSClientConfig:       tlsConfig,
 		ForceAttemptHTTP2:     true,
@@ -188,8 +187,6 @@ func (t *EgressGuardTransport) RoundTrip(req *http.Request) (*http.Response, err
 		TLSHandshakeTimeout:   10 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
 	}
-
-	return pinnedTransport.RoundTrip(req)
 }
 
 // NewClient returns an http.Client pre-configured with EgressGuardTransport.

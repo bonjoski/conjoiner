@@ -1,4 +1,4 @@
-package main
+package cli
 
 import (
 	"encoding/json"
@@ -35,13 +35,28 @@ func runDoctorCommand(args []string, stdout, stderr io.Writer) int {
 		return renderUsageErr(stderr, "CONJOINER_DOCTOR_ARGS", fmt.Sprintf("unexpected argument %q", fs.Arg(0)), "conjoiner doctor [--json] [--fix]", *asJSON, *showWhy)
 	}
 
+	checks, overall, remediation, runtimeDir := collectDoctorChecks(*fix)
+
+	strict := isConjoinerStrictMode()
+	checks = append(checks, doctorStrictCheck(strict))
+
+	sessID := resolveActiveSessionID()
+	checks = append(checks, doctorSessionCheck(sessID))
+
+	renderDoctorOutput(stdout, *asJSON, *quiet, overall, runtimeDir, strict, sessID, checks, remediation)
+	if overall == "FAIL" {
+		return ux.ExitGeneralErr
+	}
+	return ux.ExitOK
+}
+
+func collectDoctorChecks(fix bool) ([]conjoinerDoctorCheck, string, string, string) {
 	var checks []conjoinerDoctorCheck
 	overall := "READY"
 	remediation := ""
 
 	runtimeDir, dirErr := resolveConjoinerRuntimeDir()
 	if dirErr != nil {
-		overall = "FAIL"
 		remediation = "Remove symlinks on CONJOINER_RUNTIME_DIR or ~/.conjoiner"
 		checks = append(checks, conjoinerDoctorCheck{
 			Name:        "runtime_dir",
@@ -49,66 +64,46 @@ func runDoctorCommand(args []string, stdout, stderr io.Writer) int {
 			Summary:     dirErr.Error(),
 			Remediation: remediation,
 		})
-	} else {
-		dirCheck := inspectAndMaybeFixRuntimeDir(runtimeDir, *fix)
-		checks = append(checks, dirCheck)
-		if dirCheck.Status == "fail" {
-			overall = "FAIL"
-			remediation = dirCheck.Remediation
-		} else if dirCheck.Status == "warn" && overall == "READY" {
-			overall = "DEGRADED"
-			remediation = dirCheck.Remediation
-		}
+		return checks, "FAIL", remediation, runtimeDir
+	}
 
-		keyCheck := inspectAndMaybeFixBrokerKey(runtimeDir, *fix)
-		checks = append(checks, keyCheck)
-		if keyCheck.Status == "fail" {
+	applyCheck := func(c conjoinerDoctorCheck) {
+		checks = append(checks, c)
+		if c.Status == "fail" {
 			overall = "FAIL"
-			remediation = keyCheck.Remediation
-		} else if keyCheck.Status == "warn" && overall == "READY" {
+			remediation = c.Remediation
+		} else if c.Status == "warn" && overall == "READY" {
 			overall = "DEGRADED"
 			if remediation == "" {
-				remediation = keyCheck.Remediation
-			}
-		}
-
-		revPath := getRevocationsFilePath()
-		revCheck := inspectAndMaybeFixRevocations(runtimeDir, revPath, *fix)
-		checks = append(checks, revCheck)
-		if revCheck.Status == "fail" {
-			overall = "FAIL"
-			remediation = revCheck.Remediation
-		} else if revCheck.Status == "warn" && overall == "READY" {
-			overall = "DEGRADED"
-			if remediation == "" {
-				remediation = revCheck.Remediation
+				remediation = c.Remediation
 			}
 		}
 	}
 
-	strict := isConjoinerStrictMode()
-	strictSummary := "Default fail-closed checks active (CONJOINER_STRICT_MODE not set; set =1 to forbid --allow-unbounded-ceiling)"
+	applyCheck(inspectAndMaybeFixRuntimeDir(runtimeDir, fix))
+	applyCheck(inspectAndMaybeFixBrokerKey(runtimeDir, fix))
+	applyCheck(inspectAndMaybeFixRevocations(runtimeDir, getRevocationsFilePath(), fix))
+	return checks, overall, remediation, runtimeDir
+}
+
+func doctorStrictCheck(strict bool) conjoinerDoctorCheck {
+	summary := "Default fail-closed checks active (CONJOINER_STRICT_MODE not set; set =1 to forbid --allow-unbounded-ceiling)"
 	if strict {
-		strictSummary = "CONJOINER_STRICT_MODE=1 enabled; unbounded --ai mandates rejected fail-closed"
+		summary = "CONJOINER_STRICT_MODE=1 enabled; unbounded --ai mandates rejected fail-closed"
 	}
-	checks = append(checks, conjoinerDoctorCheck{
-		Name:    "strict_mode",
-		Status:  "pass",
-		Summary: strictSummary,
-	})
+	return conjoinerDoctorCheck{Name: "strict_mode", Status: "pass", Summary: summary}
+}
 
-	sessID := resolveActiveSessionID()
-	sessSummary := "Global session scope (CONJOINER_SESSION_ID/FABRIAL_SESSION_ID unset)"
+func doctorSessionCheck(sessID string) conjoinerDoctorCheck {
+	summary := "Global session scope (CONJOINER_SESSION_ID/FABRIAL_SESSION_ID unset)"
 	if sessID != "" {
-		sessSummary = fmt.Sprintf("Worktree-isolated session scope active (%s)", ux.SanitizeSingleLine(sessID))
+		summary = fmt.Sprintf("Worktree-isolated session scope active (%s)", ux.SanitizeSingleLine(sessID))
 	}
-	checks = append(checks, conjoinerDoctorCheck{
-		Name:    "session_isolation",
-		Status:  "pass",
-		Summary: sessSummary,
-	})
+	return conjoinerDoctorCheck{Name: "session_isolation", Status: "pass", Summary: summary}
+}
 
-	if *asJSON {
+func renderDoctorOutput(stdout io.Writer, asJSON, quiet bool, overall, runtimeDir string, strict bool, sessID string, checks []conjoinerDoctorCheck, remediation string) {
+	if asJSON {
 		enc := json.NewEncoder(stdout)
 		enc.SetEscapeHTML(false)
 		_ = enc.Encode(map[string]any{
@@ -120,7 +115,9 @@ func runDoctorCommand(args []string, stdout, stderr io.Writer) int {
 			"checks":          checks,
 			"remediation_cmd": remediation,
 		})
-	} else if !*quiet || overall != "READY" {
+		return
+	}
+	if !quiet || overall != "READY" {
 		_, _ = fmt.Fprintf(stdout, "conjoiner doctor: %s (runtime=%s)\n", overall, runtimeDir)
 		for _, c := range checks {
 			_, _ = fmt.Fprintf(stdout, "  [%s] %-18s %s\n", strings.ToUpper(c.Status), c.Name, c.Summary)
@@ -129,12 +126,6 @@ func runDoctorCommand(args []string, stdout, stderr io.Writer) int {
 			}
 		}
 	}
-
-	_ = stderr
-	if overall == "FAIL" {
-		return ux.ExitGeneralErr
-	}
-	return ux.ExitOK
 }
 
 func inspectAndMaybeFixRuntimeDir(runtimeDir string, fix bool) conjoinerDoctorCheck {

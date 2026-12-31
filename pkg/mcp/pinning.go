@@ -308,21 +308,7 @@ func UpsertToolPins(filePath string, pins []ToolPin) error {
 	pinFileMu.Lock()
 	defer pinFileMu.Unlock()
 
-	if lfi, err := os.Lstat(dir); err == nil && (lfi.Mode()&os.ModeSymlink != 0 || !lfi.IsDir()) {
-		return fmt.Errorf("%w: refusing symlinked or non-directory pin directory %s", ErrInvalidPinConfig, dir)
-	}
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return err
-	}
-	dirInfo, err := os.Lstat(dir)
-	if err != nil {
-		return err
-	}
-	if dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
-		return fmt.Errorf("%w: refusing symlinked or non-directory pin directory %s", ErrInvalidPinConfig, dir)
-	}
-
-	root, err := os.OpenRoot(dir)
+	root, err := openConfinedPinDir(dir)
 	if err != nil {
 		return err
 	}
@@ -339,19 +325,42 @@ func UpsertToolPins(filePath string, pins []ToolPin) error {
 	}
 	defer unlockFile(lockF)
 
-	manifest := ToolPinManifest{
-		SchemaVersion: ToolPinSchemaVersion,
+	manifest, err := loadAndMergePinManifest(root, base, cleaned, validated)
+	if err != nil {
+		return err
 	}
+	return writeTempAndRenamePinManifest(root, base, manifest)
+}
+
+func openConfinedPinDir(dir string) (*os.Root, error) {
+	if lfi, err := os.Lstat(dir); err == nil && (lfi.Mode()&os.ModeSymlink != 0 || !lfi.IsDir()) {
+		return nil, fmt.Errorf("%w: refusing symlinked or non-directory pin directory %s", ErrInvalidPinConfig, dir)
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return nil, err
+	}
+	dirInfo, err := os.Lstat(dir)
+	if err != nil {
+		return nil, err
+	}
+	if dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
+		return nil, fmt.Errorf("%w: refusing symlinked or non-directory pin directory %s", ErrInvalidPinConfig, dir)
+	}
+	return os.OpenRoot(dir)
+}
+
+func loadAndMergePinManifest(root *os.Root, base, cleaned string, validated []ToolPin) (ToolPinManifest, error) {
+	manifest := ToolPinManifest{SchemaVersion: ToolPinSchemaVersion}
 	data, readErr := readPinManifestInRoot(root, base, cleaned)
 	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
-		return fmt.Errorf("failed reading existing pins %s: %w", cleaned, readErr)
+		return manifest, fmt.Errorf("failed reading existing pins %s: %w", cleaned, readErr)
 	}
 	if readErr == nil && len(bytes.TrimSpace(data)) > 0 {
 		if hasDuplicateJSONKeys(data) {
-			return fmt.Errorf("%w: existing pin manifest %s has duplicate JSON keys", ErrInvalidPinConfig, cleaned)
+			return manifest, fmt.Errorf("%w: existing pin manifest %s has duplicate JSON keys", ErrInvalidPinConfig, cleaned)
 		}
 		if err := json.Unmarshal(data, &manifest); err != nil {
-			return fmt.Errorf("%w: corrupt pin manifest %s: %v", ErrInvalidPinConfig, cleaned, err)
+			return manifest, fmt.Errorf("%w: corrupt pin manifest %s: %w", ErrInvalidPinConfig, cleaned, err)
 		}
 		if manifest.SchemaVersion == "" {
 			manifest.SchemaVersion = ToolPinSchemaVersion
@@ -378,7 +387,10 @@ func UpsertToolPins(filePath string, pins []ToolPin) error {
 		}
 		return manifest.Pins[i].ToolName < manifest.Pins[j].ToolName
 	})
+	return manifest, nil
+}
 
+func writeTempAndRenamePinManifest(root *os.Root, base string, manifest ToolPinManifest) error {
 	out, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
 		return err

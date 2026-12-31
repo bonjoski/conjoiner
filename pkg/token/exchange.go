@@ -213,109 +213,96 @@ func (b *TokenBroker) ExchangeToken(ctx context.Context, req TokenExchangeReques
 	default:
 	}
 
-	// 1. Verify standard grant type
 	if req.GrantType != GrantTypeTokenExchange {
 		return nil, nil, fmt.Errorf("%w: got '%s'", ErrInvalidGrantType, req.GrantType)
 	}
-
 	if req.SubjectTokenType != TokenTypeAccessToken {
 		return nil, nil, fmt.Errorf("%w: got '%s'", ErrInvalidTokenType, req.SubjectTokenType)
 	}
-
 	if req.DPoPProof == "" {
 		return nil, nil, ErrMissingDPoPProof
 	}
 
 	now := time.Now().UTC()
-
-	// Resolve canonical HTU for DPoP verification
-	expectedURI := b.exchangeURI
-	if expectedURI != "" {
-		if req.ExchangeURI != "" && req.ExchangeURI != expectedURI {
-			return nil, nil, fmt.Errorf("%w: got exchange_uri '%s', expected '%s'", ErrURIMismatch, req.ExchangeURI, expectedURI)
-		}
-	} else if strings.TrimSpace(req.ExchangeURI) != "" {
-		expectedURI = strings.TrimSpace(req.ExchangeURI)
-	} else {
-		expectedURI = DefaultExchangeURI
+	expectedURI, err := b.resolveExchangeURI(req.ExchangeURI)
+	if err != nil {
+		return nil, nil, err
 	}
 
-	// 2. Validate DPoP proof presented by the requesting sub-agent (full JWK or kid-compact)
 	dpopPayload, dpopJWK, err := ValidateProofWithKeyResolver(
-		req.DPoPProof,
-		"POST",
-		expectedURI,
-		"", // Child proof binds the new child key; if ATH is supplied, checked below on self-attenuation
-		"",
-		30*time.Second,
-		b.replayCache,
-		now,
-		b.keyResolver,
+		req.DPoPProof, "POST", expectedURI, "", "", 30*time.Second, b.replayCache, now, b.keyResolver,
 	)
 	if err != nil {
 		return nil, nil, fmt.Errorf("dpop proof verification failed: %w", err)
 	}
-
 	childDPoPThumbprint := dpopJWK.Thumbprint()
 
-	// 3. Verify parent subject token
 	parentToken, err := ParseAndVerifyToken(req.SubjectToken, b.brokerPubKey, now)
 	if err != nil {
 		return nil, nil, fmt.Errorf("subject token verification failed: %w", err)
 	}
-
-	// 4. Enforce Proof-of-Possession of parent token's bound DPoP key (CNJ-02)
-	if parentToken.CNF.JKT != "" {
-		if req.ParentDPoPProof != "" {
-			_, parentJWK, err := ValidateProofWithKeyResolver(
-				req.ParentDPoPProof,
-				"POST",
-				expectedURI,
-				req.SubjectToken, // Require RFC 9449 ath binding to SubjectToken
-				"",
-				30*time.Second,
-				b.replayCache,
-				now,
-				b.keyResolver,
-			)
-			if err != nil {
-				return nil, nil, fmt.Errorf("parent dpop proof verification failed: %w", err)
-			}
-			if !parentToken.VerifyDPoPBinding(parentJWK.Thumbprint()) {
-				return nil, nil, fmt.Errorf("%w: parent dpop proof key does not match subject_token cnf.jkt", ErrDPoPBindingMismatch)
-			}
-		} else {
-			// Self-attenuation: only permitted if child DPoP key IS the parent DPoP key
-			if !parentToken.VerifyDPoPBinding(childDPoPThumbprint) {
-				return nil, nil, fmt.Errorf("%w: missing parent dpop proof for subject_token bound to cnf.jkt", ErrDPoPBindingMismatch)
-			}
-			if dpopPayload.ATH != "" && dpopPayload.ATH != ComputeATH(req.SubjectToken) {
-				return nil, nil, ErrATHMismatch
-			}
-		}
+	if err := b.verifyParentDPoPBinding(parentToken, req, expectedURI, dpopPayload, childDPoPThumbprint, now); err != nil {
+		return nil, nil, err
 	}
-
 	if parentToken.Depth >= attenuation.MaxDelegationDepth {
 		return nil, nil, fmt.Errorf("%w: current depth %d", attenuation.ErrMaxDepthExceeded, parentToken.Depth)
 	}
 
-	// 5. Perform scope attenuation: ChildScope ⊆ ParentScope
+	return b.mintAttenuatedChildToken(parentToken, req, childDPoPThumbprint, now)
+}
+
+func (b *TokenBroker) resolveExchangeURI(reqURI string) (string, error) {
+	if b.exchangeURI != "" {
+		if reqURI != "" && reqURI != b.exchangeURI {
+			return "", fmt.Errorf("%w: got exchange_uri '%s', expected '%s'", ErrURIMismatch, reqURI, b.exchangeURI)
+		}
+		return b.exchangeURI, nil
+	}
+	if trimmed := strings.TrimSpace(reqURI); trimmed != "" {
+		return trimmed, nil
+	}
+	return DefaultExchangeURI, nil
+}
+
+func (b *TokenBroker) verifyParentDPoPBinding(parentToken *TaskToken, req TokenExchangeRequest, expectedURI string, dpopPayload *DPoPPayload, childThumbprint string, now time.Time) error {
+	if parentToken.CNF.JKT == "" {
+		return nil
+	}
+	if req.ParentDPoPProof != "" {
+		_, parentJWK, err := ValidateProofWithKeyResolver(
+			req.ParentDPoPProof, "POST", expectedURI, req.SubjectToken, "", 30*time.Second, b.replayCache, now, b.keyResolver,
+		)
+		if err != nil {
+			return fmt.Errorf("parent dpop proof verification failed: %w", err)
+		}
+		if !parentToken.VerifyDPoPBinding(parentJWK.Thumbprint()) {
+			return fmt.Errorf("%w: parent dpop proof key does not match subject_token cnf.jkt", ErrDPoPBindingMismatch)
+		}
+		return nil
+	}
+	if !parentToken.VerifyDPoPBinding(childThumbprint) {
+		return fmt.Errorf("%w: missing parent dpop proof for subject_token bound to cnf.jkt", ErrDPoPBindingMismatch)
+	}
+	if dpopPayload.ATH != "" && dpopPayload.ATH != ComputeATH(req.SubjectToken) {
+		return ErrATHMismatch
+	}
+	return nil
+}
+
+func (b *TokenBroker) mintAttenuatedChildToken(parentToken *TaskToken, req TokenExchangeRequest, childDPoPThumbprint string, now time.Time) (*TokenExchangeResponse, *TaskToken, error) {
 	parentScopeSet, err := parentToken.ScopeSet()
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed parsing parent scopes: %w", err)
 	}
-
 	requestedScopeSet, err := attenuation.NewScopeSet(req.Scope...)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed parsing requested scopes: %w", err)
 	}
-
 	attenuatedScopeSet, err := attenuation.Attenuate(parentScopeSet, requestedScopeSet)
 	if err != nil {
 		return nil, nil, fmt.Errorf("attenuation denied: %w", err)
 	}
 
-	// 6. Enforce strict 30s TTL (up to MaxAllowedTTL) AND clamp strictly <= parentToken.ExpiresAt
 	ttl := req.TTL
 	if ttl == 0 {
 		ttl = b.defaultTTL
@@ -323,7 +310,6 @@ func (b *TokenBroker) ExchangeToken(ctx context.Context, req TokenExchangeReques
 	if ttl > MaxAllowedTTL {
 		return nil, nil, fmt.Errorf("%w: %v > %v", ErrTTLTooLarge, ttl, MaxAllowedTTL)
 	}
-
 	childExpiresAt := now.Add(ttl).Unix()
 	if childExpiresAt > parentToken.ExpiresAt {
 		childExpiresAt = parentToken.ExpiresAt
@@ -336,43 +322,30 @@ func (b *TokenBroker) ExchangeToken(ctx context.Context, req TokenExchangeReques
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to generate child token jti: %w", err)
 	}
-
 	childSubject := req.Subject
 	if childSubject == "" {
 		childSubject = fmt.Sprintf("%s:delegated:%s", parentToken.Subject, childJTI[:8])
 	}
-
 	childAudience := req.Audience
 	if childAudience == "" {
 		childAudience = parentToken.Audience
 	}
 
 	childToken := &TaskToken{
-		JTI:           childJTI,
-		Issuer:        b.issuer,
-		Subject:       childSubject,
-		SessionID:     parentToken.SessionID,
-		Audience:      childAudience,
-		IssuedAt:      now.Unix(),
-		ExpiresAt:     childExpiresAt,
-		Scope:         attenuatedScopeSet.Strings(),
-		CNF:           CNF{JKT: childDPoPThumbprint},
-		ParentTokenID: parentToken.JTI,
-		Depth:         parentToken.Depth + 1,
+		JTI: childJTI, Issuer: b.issuer, Subject: childSubject, SessionID: parentToken.SessionID,
+		Audience: childAudience, IssuedAt: now.Unix(), ExpiresAt: childExpiresAt,
+		Scope: attenuatedScopeSet.Strings(), CNF: CNF{JKT: childDPoPThumbprint},
+		ParentTokenID: parentToken.JTI, Depth: parentToken.Depth + 1,
 	}
-
 	signedChildToken, err := childToken.Sign(b.brokerPrivKey)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to sign child token: %w", err)
 	}
-
-	response := &TokenExchangeResponse{
+	return &TokenExchangeResponse{
 		AccessToken:     signedChildToken,
 		IssuedTokenType: TokenTypeAccessToken,
 		TokenType:       "DPoP",
 		ExpiresIn:       childExpiresAt - now.Unix(),
 		Scope:           strings.Join(attenuatedScopeSet.Strings(), " "),
-	}
-
-	return response, childToken, nil
+	}, childToken, nil
 }

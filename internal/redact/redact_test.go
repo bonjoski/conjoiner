@@ -48,10 +48,10 @@ const normalText = "Please refactor this code to use connection pooling.";
 	if strings.Contains(redacted, "SuperSecretPassword999!") {
 		t.Errorf("vault secret was not redacted")
 	}
-	if strings.Contains(redacted, "AKIA" + "IOSFODNN7EXAMPLE") {
+	if strings.Contains(redacted, "AKIA"+"IOSFODNN7EXAMPLE") {
 		t.Errorf("AWS key was not redacted")
 	}
-	if strings.Contains(redacted, "sk-" + "ant-api03") {
+	if strings.Contains(redacted, "sk-"+"ant-api03") {
 		t.Errorf("Anthropic key was not redacted")
 	}
 	if !strings.Contains(redacted, "[SECRET_REF_") {
@@ -70,7 +70,7 @@ const normalText = "Please refactor this code to use connection pooling.";
 	if !strings.Contains(restored, "SuperSecretPassword999!") {
 		t.Errorf("restored text does not contain original vault secret")
 	}
-	if !strings.Contains(restored, "AKIA" + "IOSFODNN7EXAMPLE") {
+	if !strings.Contains(restored, "AKIA"+"IOSFODNN7EXAMPLE") {
 		t.Errorf("restored text does not contain original AWS key")
 	}
 }

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -11,7 +12,7 @@ import (
 
 func TestConjoinerDocsParityAndZeroPrivateRefs(t *testing.T) {
 	var helpBuf, errBuf bytes.Buffer
-	if code := runCLI([]string{"--help"}, strings.NewReader(""), &helpBuf, &errBuf); code != 0 {
+	if code := runCLI(context.Background(), []string{"--help"}, strings.NewReader(""), &helpBuf, &errBuf); code != 0 {
 		t.Fatalf("root --help failed: code=%d stderr=%q", code, errBuf.String())
 	}
 	helpText := helpBuf.String()

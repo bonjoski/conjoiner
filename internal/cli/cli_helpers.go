@@ -1,4 +1,4 @@
-package main
+package cli
 
 import (
 	"errors"
@@ -10,9 +10,9 @@ import (
 	"strconv"
 	"strings"
 
-	kitbuildinfo "github.com/bonjoski/kit/buildinfo"
 	"github.com/bonjoski/conjoiner/pkg/ux"
 	"github.com/bonjoski/conjoiner/pkg/version"
+	kitbuildinfo "github.com/bonjoski/kit/buildinfo"
 )
 
 func isConjoinerStrictMode() bool {
