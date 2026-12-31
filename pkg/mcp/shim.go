@@ -187,8 +187,27 @@ type TransportShim struct {
 	lastSIRID             string
 	pendingSIRID          map[string]string
 	pinStore              *PinStore
+	ctxMu                 sync.RWMutex
+	runCtx                context.Context
+	nextRunID             uint64
+	activeRuns            []activeRunEntry
 	pendingMu             sync.Mutex
 	pending               map[string]string // maps request ID string to method name
+}
+
+type activeRunEntry struct {
+	id  uint64
+	ctx context.Context
+}
+
+func (s *TransportShim) lifecycleCtx() context.Context {
+	s.ctxMu.RLock()
+	ctx := s.runCtx
+	s.ctxMu.RUnlock()
+	if ctx != nil {
+		return ctx
+	}
+	return context.Background()
 }
 
 func resolveAmbientBrokerPubKey() *mldsa.PublicKey {
@@ -507,7 +526,7 @@ func setEnvVar(env []string, key, value string) []string {
 	return append(env, prefix+value)
 }
 
-func (s *TransportShim) buildChildEnv(environ []string) []string {
+func (s *TransportShim) buildChildEnv(ctx context.Context, environ []string) []string {
 	clean := SanitizeChildEnv(environ)
 	sessID := s.resolveSessionID()
 	if sessID != "" {
@@ -524,7 +543,7 @@ func (s *TransportShim) buildChildEnv(environ []string) []string {
 		if s.verifiedToken != nil && s.verifiedToken.Subject != "" {
 			agentID = s.verifiedToken.Subject
 		}
-		rec, err := s.ledger.Record(context.Background(), ledger.IntentRecord{
+		rec, err := s.ledger.Record(ctx, ledger.IntentRecord{
 			SessionID:     sessionForSIR,
 			AgentIdentity: agentID,
 			ToolName:      "mcp-shim:session",
@@ -547,8 +566,30 @@ func (s *TransportShim) buildChildEnv(environ []string) []string {
 
 // Run executes the target command subprocess and transparently pipes stdin/stdout through security filters.
 func (s *TransportShim) Run(ctx context.Context, clientIn io.Reader, clientOut io.Writer, clientErr io.Writer) error {
+	s.ctxMu.Lock()
+	s.nextRunID++
+	runID := s.nextRunID
+	s.activeRuns = append(s.activeRuns, activeRunEntry{id: runID, ctx: ctx})
+	s.runCtx = ctx
+	s.ctxMu.Unlock()
+	defer func() {
+		s.ctxMu.Lock()
+		for i, entry := range s.activeRuns {
+			if entry.id == runID {
+				s.activeRuns = append(s.activeRuns[:i], s.activeRuns[i+1:]...)
+				break
+			}
+		}
+		if len(s.activeRuns) > 0 {
+			s.runCtx = s.activeRuns[len(s.activeRuns)-1].ctx
+		} else {
+			s.runCtx = nil
+		}
+		s.ctxMu.Unlock()
+	}()
+
 	cmd := exec.CommandContext(ctx, s.cfg.TargetCommand, s.cfg.TargetArgs...)
-	cmd.Env = s.buildChildEnv(os.Environ())
+	cmd.Env = s.buildChildEnv(ctx, os.Environ())
 
 	childStdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -585,7 +626,7 @@ func (s *TransportShim) Run(ctx context.Context, clientIn io.Reader, clientOut i
 	go func() {
 		defer wg.Done()
 		defer childStdin.Close()
-		if err := s.pipeClientToServer(clientIn, childStdin, clientOut); err != nil && !errors.Is(err, io.EOF) {
+		if err := s.pipeClientToServer(ctx, clientIn, childStdin, clientOut); !errors.Is(err, io.EOF) {
 			errChan <- err
 		}
 	}()
@@ -594,7 +635,7 @@ func (s *TransportShim) Run(ctx context.Context, clientIn io.Reader, clientOut i
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		if err := s.pipeServerToClient(childStdout, clientOut); err != nil && !errors.Is(err, io.EOF) {
+		if err := s.pipeServerToClient(ctx, childStdout, clientOut); !errors.Is(err, io.EOF) {
 			errChan <- err
 		}
 	}()
@@ -688,10 +729,13 @@ func (s *TransportShim) writeToolDenial(w io.Writer, id json.RawMessage, legacyC
 }
 
 // pipeClientToServer processes inbound JSON-RPC messages from client IDE to MCP server.
-func (s *TransportShim) pipeClientToServer(r io.Reader, serverIn io.Writer, clientOut io.Writer) error {
+func (s *TransportShim) pipeClientToServer(ctx context.Context, r io.Reader, serverIn io.Writer, clientOut io.Writer) error {
 	reader := bufio.NewReaderSize(r, 64*1024)
 
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		line, tooLong, err := readBoundedLine(reader, s.cfg.MaxMessageSize)
 		if tooLong {
 			writeJSONRPCError(clientOut, nil, ErrCodeInvalidRequest,
@@ -705,7 +749,10 @@ func (s *TransportShim) pipeClientToServer(r io.Reader, serverIn io.Writer, clie
 		if len(line) > 0 {
 			trimmed := bytes.TrimSpace(line)
 			if len(trimmed) > 0 {
-				forwarded, shouldForward := s.processInboundLine(trimmed, clientOut)
+				if cErr := ctx.Err(); cErr != nil {
+					return cErr
+				}
+				forwarded, shouldForward := s.processInboundLine(ctx, trimmed, clientOut)
 				if !shouldForward {
 					continue
 				}
@@ -797,16 +844,20 @@ func hasDuplicateJSONKeys(data []byte) bool {
 // HandleInboundLine evaluates and filters an inbound JSON-RPC message.
 // If permitted and serverIn is non-nil, writes the (potentially lineage-enriched) frame to serverIn.
 func (s *TransportShim) HandleInboundLine(line []byte, serverIn io.Writer, clientOut io.Writer) bool {
-	return s.handleInboundLine(line, serverIn, clientOut)
+	return s.handleInboundLineContext(s.lifecycleCtx(), line, serverIn, clientOut)
 }
 
 // HandleOutboundLine inspects, tags trace metadata, and sanitizes an outbound JSON-RPC message.
 func (s *TransportShim) HandleOutboundLine(line []byte) []byte {
-	return s.handleOutboundLine(line)
+	return s.handleOutboundLineContext(s.lifecycleCtx(), line)
 }
 
 func (s *TransportShim) handleInboundLine(line []byte, serverIn io.Writer, clientOut io.Writer) bool {
-	forwarded, ok := s.processInboundLine(line, clientOut)
+	return s.handleInboundLineContext(s.lifecycleCtx(), line, serverIn, clientOut)
+}
+
+func (s *TransportShim) handleInboundLineContext(ctx context.Context, line []byte, serverIn io.Writer, clientOut io.Writer) bool {
+	forwarded, ok := s.processInboundLine(ctx, line, clientOut)
 	if ok && serverIn != nil {
 		if !bytes.HasSuffix(forwarded, []byte("\n")) {
 			forwarded = append(forwarded, '\n')
@@ -816,7 +867,7 @@ func (s *TransportShim) handleInboundLine(line []byte, serverIn io.Writer, clien
 	return ok
 }
 
-func (s *TransportShim) recordSIR(sessionID, toolName, dpopSig string, rawArgs json.RawMessage, verdict ledger.PolicyVerdict, reason string) string {
+func (s *TransportShim) recordSIR(ctx context.Context, sessionID, toolName, dpopSig string, rawArgs json.RawMessage, verdict ledger.PolicyVerdict, reason string) string {
 	if s.ledger == nil {
 		return ""
 	}
@@ -842,13 +893,16 @@ func (s *TransportShim) recordSIR(sessionID, toolName, dpopSig string, rawArgs j
 		RejectionReason: reason,
 	}
 
+	recCtx, recCancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer recCancel()
+
 	var receiptID string
 	if verdict == ledger.VerdictAllow {
-		if rec, err := s.ledger.Record(context.Background(), intent); err == nil && rec != nil {
+		if rec, err := s.ledger.Record(recCtx, intent); err == nil && rec != nil {
 			receiptID = FormatBLPRReceiptID(rec.ReceiptID)
 		}
 	} else {
-		if proof, err := s.ledger.RecordRejection(context.Background(), intent); err == nil && proof != nil && proof.Receipt != nil {
+		if proof, err := s.ledger.RecordRejection(recCtx, intent); err == nil && proof != nil && proof.Receipt != nil {
 			receiptID = FormatBLPRReceiptID(proof.Receipt.ReceiptID)
 		}
 	}
@@ -963,7 +1017,7 @@ func injectLineageIntoInboundFrame(trimmed []byte, sessionID, sirID string) []by
 
 // processInboundLine checks permissions, DPoP, path containment, taint, and prompt injection on inbound client messages.
 // Fails closed (returns nil, false and writes an error/UB-MCP-v1 CallToolResult) on batch arrays, malformed JSON, or policy violations.
-func (s *TransportShim) processInboundLine(line []byte, clientOut io.Writer) ([]byte, bool) {
+func (s *TransportShim) processInboundLine(ctx context.Context, line []byte, clientOut io.Writer) ([]byte, bool) {
 	trimmed := bytes.TrimSpace(line)
 	if len(trimmed) == 0 {
 		return nil, false
@@ -998,7 +1052,7 @@ func (s *TransportShim) processInboundLine(line []byte, clientOut io.Writer) ([]
 	// Enforce live token TTL when configured with a verified TaskToken
 	if s.verifiedToken != nil && s.verifiedToken.IsExpired(time.Now().UTC()) {
 		if msg.Method == "tools/call" && s.ubMCPv1Errors {
-			sirID := s.recordSIR(s.resolveSessionID(), "tools/call", "", nil, ledger.VerdictDenyScope, "task token expired")
+			sirID := s.recordSIR(ctx, s.resolveSessionID(), "tools/call", "", nil, ledger.VerdictDenyScope, "task token expired")
 			s.writeToolDenial(clientOut, msg.ID, ErrCodeTokenExpired, "Conjoiner task token has expired", UBMCPv1Error{
 				Code:           "CONJOINER_TOKEN_EXPIRED",
 				ExitCode:       ExitCodePolicyDeny,
@@ -1017,7 +1071,7 @@ func (s *TransportShim) processInboundLine(line []byte, clientOut io.Writer) ([]
 	// Enforce live token revocation when configured with a verified TaskToken
 	if s.verifiedToken != nil && s.revocationStore != nil && s.revocationStore.IsRevoked(s.verifiedToken.JTI, s.verifiedToken.SessionID, s.verifiedToken.Subject) {
 		if msg.Method == "tools/call" && s.ubMCPv1Errors {
-			sirID := s.recordSIR(s.resolveSessionID(), "tools/call", "", nil, ledger.VerdictDenyScope, "task token revoked")
+			sirID := s.recordSIR(ctx, s.resolveSessionID(), "tools/call", "", nil, ledger.VerdictDenyScope, "task token revoked")
 			s.writeToolDenial(clientOut, msg.ID, ErrCodePolicyViolation, "Conjoiner task token has been revoked", UBMCPv1Error{
 				Code:           "CONJOINER_TOKEN_REVOKED",
 				ExitCode:       ExitCodePolicyDeny,
@@ -1089,7 +1143,7 @@ func (s *TransportShim) processInboundLine(line []byte, clientOut io.Writer) ([]
 		}
 
 		if s.cfg.AllowedMCPTools != nil && !isMCPToolAllowlisted(params.Name, s.cfg.AllowedMCPTools) {
-			sirID := s.recordSIR(activeSessionID, params.Name, "", params.Arguments, ledger.VerdictDenyScope, "tool blocked by allowed_mcp_tools policy")
+			sirID := s.recordSIR(ctx, activeSessionID, params.Name, "", params.Arguments, ledger.VerdictDenyScope, "tool blocked by allowed_mcp_tools policy")
 			s.writeToolDenial(clientOut, msg.ID, ErrCodePolicyViolation,
 				"Conjoiner policy blocked tool call: tool is not permitted by allowed_mcp_tools",
 				UBMCPv1Error{
@@ -1115,7 +1169,7 @@ func (s *TransportShim) processInboundLine(line []byte, clientOut io.Writer) ([]
 				checkSub = s.verifiedToken.Subject
 			}
 			if s.revocationStore.IsRevoked(checkJTI, checkSID, checkSub) {
-				sirID := s.recordSIR(activeSessionID, params.Name, "", params.Arguments, ledger.VerdictDenyScope, "task token revoked")
+				sirID := s.recordSIR(ctx, activeSessionID, params.Name, "", params.Arguments, ledger.VerdictDenyScope, "task token revoked")
 				s.writeToolDenial(clientOut, msg.ID, ErrCodePolicyViolation,
 					"Conjoiner policy blocked tool call: task token has been revoked",
 					UBMCPv1Error{
@@ -1137,9 +1191,9 @@ func (s *TransportShim) processInboundLine(line []byte, clientOut io.Writer) ([]
 			if checker == nil {
 				checker = NewDefaultPresenceChecker()
 			}
-			if err := checker.CheckPresence(context.Background()); err != nil {
+			if err := checker.CheckPresence(ctx); err != nil {
 				LogPresenceRejection(s.cfg.AuditLogPath, params.Name, activeSessionID, err)
-				sirID := s.recordSIR(activeSessionID, params.Name, "", params.Arguments, ledger.VerdictDenyScope, "hardware presence failed")
+				sirID := s.recordSIR(ctx, activeSessionID, params.Name, "", params.Arguments, ledger.VerdictDenyScope, "hardware presence failed")
 				s.writeToolDenial(clientOut, msg.ID, ErrCodePolicyViolation,
 					"Zero-Background-Authority: User presence failed / locked",
 					UBMCPv1Error{
@@ -1185,7 +1239,7 @@ func (s *TransportShim) processInboundLine(line []byte, clientOut io.Writer) ([]
 		}
 
 		if s.cfg.RequireSessionNonce && callNonce == "" {
-			sirID := s.recordSIR(activeSessionID, params.Name, "", params.Arguments, ledger.VerdictDenyScope, "missing required session-bound nonce")
+			sirID := s.recordSIR(ctx, activeSessionID, params.Name, "", params.Arguments, ledger.VerdictDenyScope, "missing required session-bound nonce")
 			s.writeToolDenial(clientOut, msg.ID, ErrCodePolicyViolation,
 				"Conjoiner policy blocked tool call: missing required session-bound nonce",
 				UBMCPv1Error{
@@ -1202,7 +1256,7 @@ func (s *TransportShim) processInboundLine(line []byte, clientOut io.Writer) ([]
 
 		if callNonce != "" {
 			if err := s.nonceTracker.ValidateAndConsume(activeSessionID, callNonce); err != nil {
-				sirID := s.recordSIR(activeSessionID, params.Name, "", params.Arguments, ledger.VerdictDenyScope, "session-bound nonce validation failed")
+				sirID := s.recordSIR(ctx, activeSessionID, params.Name, "", params.Arguments, ledger.VerdictDenyScope, "session-bound nonce validation failed")
 				if errors.Is(err, token.ErrReplayDetected) {
 					s.writeToolDenial(clientOut, msg.ID, ErrCodePolicyViolation,
 						"Conjoiner policy blocked tool call: tool call replay detected (nonce already consumed)",
@@ -1235,7 +1289,7 @@ func (s *TransportShim) processInboundLine(line []byte, clientOut io.Writer) ([]
 		// 0d. RFC 9449 DPoP Proof Validation
 		if s.cfg.RequireDPoP || callDPoP != "" {
 			if strings.TrimSpace(callDPoP) == "" {
-				sirID := s.recordSIR(activeSessionID, params.Name, "", params.Arguments, ledger.VerdictDenyScope, "missing required DPoP proof")
+				sirID := s.recordSIR(ctx, activeSessionID, params.Name, "", params.Arguments, ledger.VerdictDenyScope, "missing required DPoP proof")
 				s.writeToolDenial(clientOut, msg.ID, ErrCodePolicyViolation,
 					"Conjoiner policy blocked tool call: missing required RFC 9449 DPoP proof",
 					UBMCPv1Error{
@@ -1266,7 +1320,7 @@ func (s *TransportShim) processInboundLine(line []byte, clientOut io.Writer) ([]
 				}
 			}
 			if dpopErr != nil {
-				sirID := s.recordSIR(activeSessionID, params.Name, callDPoP, params.Arguments, ledger.VerdictDenyScope, "DPoP validation failed")
+				sirID := s.recordSIR(ctx, activeSessionID, params.Name, callDPoP, params.Arguments, ledger.VerdictDenyScope, "DPoP validation failed")
 				s.writeToolDenial(clientOut, msg.ID, ErrCodePolicyViolation,
 					"Conjoiner policy blocked tool call: RFC 9449 DPoP proof failed verification",
 					UBMCPv1Error{
@@ -1284,7 +1338,7 @@ func (s *TransportShim) processInboundLine(line []byte, clientOut io.Writer) ([]
 
 		// 1. Semantic firewall: check tool name and arguments (raw + decoded JSON strings) for prompt injection
 		if injected, reason := DetectPromptInjection(params.Name); injected {
-			sirID := s.recordSIR(activeSessionID, params.Name, callDPoP, params.Arguments, ledger.VerdictDenyDrift, "prompt injection in tool name")
+			sirID := s.recordSIR(ctx, activeSessionID, params.Name, callDPoP, params.Arguments, ledger.VerdictDenyDrift, "prompt injection in tool name")
 			s.writeToolDenial(clientOut, msg.ID, ErrCodePromptInjectionDetected,
 				fmt.Sprintf("Conjoiner policy blocked tool call: %s", reason),
 				UBMCPv1Error{
@@ -1300,7 +1354,7 @@ func (s *TransportShim) processInboundLine(line []byte, clientOut io.Writer) ([]
 		}
 		if len(params.Arguments) > 0 {
 			if injected, reason := DetectJSONPromptInjection(params.Arguments); injected {
-				sirID := s.recordSIR(activeSessionID, params.Name, callDPoP, params.Arguments, ledger.VerdictDenyDrift, "prompt injection in tool arguments")
+				sirID := s.recordSIR(ctx, activeSessionID, params.Name, callDPoP, params.Arguments, ledger.VerdictDenyDrift, "prompt injection in tool arguments")
 				s.writeToolDenial(clientOut, msg.ID, ErrCodePromptInjectionDetected,
 					fmt.Sprintf("Conjoiner policy blocked tool call: %s", reason),
 					UBMCPv1Error{
@@ -1337,7 +1391,7 @@ func (s *TransportShim) processInboundLine(line []byte, clientOut io.Writer) ([]
 					digestAlg = "sha256"
 				}
 				reason := fmt.Sprintf("canary tripwire triggered (canary_id=%s kind=%s %s=%s)", hit.CanaryID, hit.Kind, digestAlg, digestTag)
-				sirID := s.recordSIR(activeSessionID, params.Name, callDPoP, params.Arguments, ledger.VerdictDenyDrift, reason)
+				sirID := s.recordSIR(ctx, activeSessionID, params.Name, callDPoP, params.Arguments, ledger.VerdictDenyDrift, reason)
 				s.writeToolDenial(clientOut, msg.ID, ErrCodeTaintViolation,
 					"Conjoiner policy blocked tool call: "+reason,
 					UBMCPv1Error{
@@ -1360,7 +1414,7 @@ func (s *TransportShim) processInboundLine(line []byte, clientOut io.Writer) ([]
 				taintSessionID = "default"
 			}
 			if allowed, reason := s.taintGate.EvaluateEgress(taintSessionID, params.Name, params.Arguments); !allowed {
-				sirID := s.recordSIR(activeSessionID, params.Name, callDPoP, params.Arguments, ledger.VerdictDenyDrift, "taint gate egress violation")
+				sirID := s.recordSIR(ctx, activeSessionID, params.Name, callDPoP, params.Arguments, ledger.VerdictDenyDrift, "taint gate egress violation")
 				s.writeToolDenial(clientOut, msg.ID, ErrCodeTaintViolation,
 					fmt.Sprintf("Conjoiner policy blocked egress: %s", reason),
 					UBMCPv1Error{
@@ -1378,7 +1432,7 @@ func (s *TransportShim) processInboundLine(line []byte, clientOut io.Writer) ([]
 
 		// 1c. Path Containment Validation (repo confinement against dot-dot & symlink escapes)
 		if err := s.validateArgumentPaths(params.Arguments); err != nil {
-			sirID := s.recordSIR(activeSessionID, params.Name, callDPoP, params.Arguments, ledger.VerdictDenyDrift, "path containment escape")
+			sirID := s.recordSIR(ctx, activeSessionID, params.Name, callDPoP, params.Arguments, ledger.VerdictDenyDrift, "path containment escape")
 			s.writeToolDenial(clientOut, msg.ID, ErrCodePolicyViolation,
 				fmt.Sprintf("Conjoiner policy blocked tool call: %v", err),
 				UBMCPv1Error{
@@ -1424,7 +1478,7 @@ func (s *TransportShim) processInboundLine(line []byte, clientOut io.Writer) ([]
 				}
 			}
 			if authErr != nil {
-				sirID := s.recordSIR(activeSessionID, params.Name, callDPoP, params.Arguments, ledger.VerdictDenyScope, "workflow manifest denied scope")
+				sirID := s.recordSIR(ctx, activeSessionID, params.Name, callDPoP, params.Arguments, ledger.VerdictDenyScope, "workflow manifest denied scope")
 				safeTool := sanitizeSafeToolLabel(params.Name)
 				s.writeToolDenial(clientOut, msg.ID, ErrCodeScopeDenied,
 					fmt.Sprintf("Monotonic scope attenuation denied tool invocation: %v", authErr),
@@ -1452,7 +1506,7 @@ func (s *TransportShim) processInboundLine(line []byte, clientOut io.Writer) ([]
 
 		if !authorized {
 			toolScope := fmt.Sprintf("tool:exec:%s", params.Name)
-			sirID := s.recordSIR(activeSessionID, params.Name, callDPoP, params.Arguments, ledger.VerdictDenyScope, "monotonic scope attenuation denied")
+			sirID := s.recordSIR(ctx, activeSessionID, params.Name, callDPoP, params.Arguments, ledger.VerdictDenyScope, "monotonic scope attenuation denied")
 			safeTool := sanitizeSafeToolLabel(params.Name)
 			s.writeToolDenial(clientOut, msg.ID, ErrCodeScopeDenied,
 				fmt.Sprintf("Monotonic scope attenuation denied tool invocation: %s (required: %s)", params.Name, toolScope),
@@ -1470,7 +1524,7 @@ func (s *TransportShim) processInboundLine(line []byte, clientOut io.Writer) ([]
 
 		// 3. Verify tool is pinned when SchemaPinStore is active (prevent bypassing tools/list pinning)
 		if s.pinStore != nil && !s.pinStore.HasPin(params.Name) {
-			sirID := s.recordSIR(activeSessionID, params.Name, callDPoP, params.Arguments, ledger.VerdictDenyDrift, "unpinned MCP tool call")
+			sirID := s.recordSIR(ctx, activeSessionID, params.Name, callDPoP, params.Arguments, ledger.VerdictDenyDrift, "unpinned MCP tool call")
 			safeTool := sanitizeSafeToolLabel(params.Name)
 			s.writeToolDenial(clientOut, msg.ID, ErrCodePolicyViolation,
 				fmt.Sprintf("Conjoiner policy blocked unpinned MCP tool call: %s", safeTool),
@@ -1487,7 +1541,7 @@ func (s *TransportShim) processInboundLine(line []byte, clientOut io.Writer) ([]
 		}
 
 		// 4. Allowed tool call: record SignedIntentReceipt (ALLOW) and propagate FABRIAL_SESSION_ID + CONJOINER_SIR_ID
-		sirID := s.recordSIR(activeSessionID, params.Name, callDPoP, params.Arguments, ledger.VerdictAllow, "")
+		sirID := s.recordSIR(ctx, activeSessionID, params.Name, callDPoP, params.Arguments, ledger.VerdictAllow, "")
 		if idStr != "" && sirID != "" {
 			s.pendingMu.Lock()
 			s.pendingSIRID[idStr] = sirID
@@ -1502,7 +1556,7 @@ func (s *TransportShim) processInboundLine(line []byte, clientOut io.Writer) ([]
 }
 
 // pipeServerToClient processes outbound responses from MCP server to client IDE.
-func (s *TransportShim) pipeServerToClient(r io.Reader, clientOut io.Writer) error {
+func (s *TransportShim) pipeServerToClient(ctx context.Context, r io.Reader, clientOut io.Writer) error {
 	reader := bufio.NewReaderSize(r, 64*1024)
 
 	for {
@@ -1519,7 +1573,7 @@ func (s *TransportShim) pipeServerToClient(r io.Reader, clientOut io.Writer) err
 		if len(line) > 0 {
 			trimmed := bytes.TrimSpace(line)
 			if len(trimmed) > 0 {
-				transformed := s.handleOutboundLine(trimmed)
+				transformed := s.handleOutboundLineContext(ctx, trimmed)
 				if _, wErr := clientOut.Write(transformed); wErr != nil {
 					return wErr
 				}
@@ -1542,6 +1596,10 @@ func (s *TransportShim) pipeServerToClient(r io.Reader, clientOut io.Writer) err
 
 // handleOutboundLine filters tool listings and scrubs credentials from responses.
 func (s *TransportShim) handleOutboundLine(line []byte) []byte {
+	return s.handleOutboundLineContext(s.lifecycleCtx(), line)
+}
+
+func (s *TransportShim) handleOutboundLineContext(ctx context.Context, line []byte) []byte {
 	trimmed := bytes.TrimSpace(line)
 	if len(trimmed) > 0 && trimmed[0] == '[' {
 		errMsg := NewErrorResponseWithData(nil, ErrCodeInvalidRequest,
@@ -1617,7 +1675,7 @@ func (s *TransportShim) handleOutboundLine(line []byte) []byte {
 		rawErr := json.Unmarshal(msg.Result, &rawList)
 		toolErr := json.Unmarshal(msg.Result, &toolResult)
 		if s.pinStore != nil && (rawErr != nil || toolErr != nil || len(rawList.Tools) != len(toolResult.Tools) || hasDuplicateJSONKeys(msg.Result)) {
-			_ = s.recordSIR(sessID, "tools/list", "", nil, ledger.VerdictDenyDrift, "malformed tools/list payload under schema pinning")
+			_ = s.recordSIR(ctx, sessID, "tools/list", "", nil, ledger.VerdictDenyDrift, "malformed tools/list payload under schema pinning")
 			errMsg := NewErrorResponseWithData(msg.ID, ErrCodePolicyViolation, "Conjoiner policy blocked malformed tools/list response under schema pinning", map[string]any{
 				"code":      "CONJOINER_MCP_SCHEMA_PIN_DENIED",
 				"exit_code": ExitCodePolicyDeny,
@@ -1633,7 +1691,7 @@ func (s *TransportShim) handleOutboundLine(line []byte) []byte {
 				if err == nil && s.scopeSet.Contains(tScope) && (s.cfg.AllowedMCPTools == nil || isMCPToolAllowlisted(t.Name, s.cfg.AllowedMCPTools)) {
 					if s.pinStore != nil && i < len(rawList.Tools) {
 						if pinErr := s.pinStore.VerifyToolEntry(rawList.Tools[i]); pinErr != nil {
-							_ = s.recordSIR(sessID, t.Name, "", nil, ledger.VerdictDenyDrift, pinErr.Error())
+							_ = s.recordSIR(ctx, sessID, t.Name, "", nil, ledger.VerdictDenyDrift, pinErr.Error())
 							safeTool := sanitizeSafeToolLabel(t.Name)
 							errMsg := NewErrorResponseWithData(msg.ID, ErrCodePolicyViolation,
 								fmt.Sprintf("Conjoiner policy blocked drifted or unpinned MCP tool %q: %s", safeTool, sanitizeUBText(pinErr.Error())),
