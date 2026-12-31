@@ -13,7 +13,15 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
+)
+
+const (
+	defaultMacPresenceCmdTimeout   = 3 * time.Second
+	defaultMacPresenceCmdWaitDelay = 2 * time.Second
+	defaultMacIORegPath            = "/usr/sbin/ioreg"
+	defaultMacStatPath             = "/usr/bin/stat"
 )
 
 var (
@@ -95,12 +103,16 @@ func (d *DefaultPresenceChecker) CheckPresence(ctx context.Context) error {
 	// 3. Native Platform Lock / Clamshell Inspection (macOS)
 	if runtime.GOOS == "darwin" {
 		// 3a. Check clamshell state: laptop lid closed
-		if isMacLidClosed() {
+		lidClosed, err := isMacLidClosed(ctx)
+		if err != nil {
+			return fmt.Errorf("%w: lid state check failed: %w", ErrPresenceFailed, err)
+		}
+		if lidClosed {
 			return fmt.Errorf("%w: laptop lid is closed", ErrPresenceFailed)
 		}
 
 		// 3b. Check active console session user
-		if !isMacConsoleActive() {
+		if !isMacConsoleActive(ctx) {
 			return fmt.Errorf("%w: console session inactive or screen locked", ErrPresenceFailed)
 		}
 
@@ -170,25 +182,70 @@ func (d *DefaultPresenceChecker) queryLocksmithDaemon(ctx context.Context) error
 	return nil
 }
 
-// isMacLidClosed checks whether AppleClamshellState is active (laptop lid closed).
-func isMacLidClosed() bool {
-	cmd := exec.Command("ioreg", "-r", "-k", "AppleClamshellState")
+func runMacPresenceCmd(ctx context.Context, timeout, waitDelay time.Duration, name string, args ...string) ([]byte, error) {
+	cmdCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	// #nosec G204 -- internal helper invoked with pinned macOS probe binaries
+	cmd := exec.CommandContext(cmdCtx, name, args...)
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		if runtime.GOOS == "windows" {
+			return cmd.Process.Kill()
+		}
+		err := cmd.Process.Signal(syscall.SIGTERM)
+		if err == nil || errors.Is(err, os.ErrProcessDone) {
+			return err
+		}
+		return cmd.Process.Kill()
+	}
+	cmd.WaitDelay = waitDelay
 	out, err := cmd.Output()
+	if err != nil && cmdCtx.Err() != nil {
+		return nil, cmdCtx.Err()
+	}
+	return out, err
+}
+
+// isMacLidClosed checks whether AppleClamshellState is active (laptop lid closed).
+func isMacLidClosed(ctx context.Context) (bool, error) {
+	return isMacLidClosedWith(ctx, defaultMacIORegPath, defaultMacPresenceCmdTimeout, defaultMacPresenceCmdWaitDelay)
+}
+
+func isMacLidClosedWith(ctx context.Context, ioregPath string, timeout, waitDelay time.Duration) (bool, error) {
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	out, err := runMacPresenceCmd(ctx, timeout, waitDelay, ioregPath, "-r", "-k", "AppleClamshellState")
 	if err != nil {
-		return false
+		if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || errors.Is(err, exec.ErrNotFound) || errors.Is(err, os.ErrNotExist) {
+			return false, err
+		}
+		return false, nil
 	}
 	// "AppleClamshellState" = Yes
 	if bytes.Contains(out, []byte(`"AppleClamshellState" = Yes`)) {
-		return true
+		return true, nil
 	}
-	return false
+	return false, nil
 }
 
 // isMacConsoleActive verifies that the console user matches the active user.
-func isMacConsoleActive() bool {
-	cmd := exec.Command("stat", "-f%Su", "/dev/console")
-	out, err := cmd.Output()
+func isMacConsoleActive(ctx context.Context) bool {
+	return isMacConsoleActiveWith(ctx, defaultMacStatPath, defaultMacPresenceCmdTimeout, defaultMacPresenceCmdWaitDelay)
+}
+
+func isMacConsoleActiveWith(ctx context.Context, statPath string, timeout, waitDelay time.Duration) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	out, err := runMacPresenceCmd(ctx, timeout, waitDelay, statPath, "-f%Su", "/dev/console")
 	if err != nil {
+		if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || errors.Is(err, exec.ErrNotFound) || errors.Is(err, os.ErrNotExist) {
+			return false
+		}
 		return true // don't fail if stat is unavailable
 	}
 	user := strings.TrimSpace(string(out))

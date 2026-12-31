@@ -7,8 +7,10 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestPresence_MockLockStateEvaluation(t *testing.T) {
@@ -147,5 +149,110 @@ func TestShim_HardwarePresenceGating(t *testing.T) {
 	forwarded = shim.handleInboundLine([]byte(callMsg), &serverIn, &clientOut)
 	if !forwarded {
 		t.Fatalf("expected tools/call to be forwarded when user presence is active: %s", clientOut.String())
+	}
+}
+
+func TestPresence_MacCmdContextCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	closed, err := isMacLidClosed(ctx)
+	if closed || !errors.Is(err, context.Canceled) {
+		t.Errorf("expected isMacLidClosed=(false, context.Canceled), got (%v, %v)", closed, err)
+	}
+	if isMacConsoleActive(ctx) {
+		t.Errorf("expected isMacConsoleActive=false on canceled context")
+	}
+
+	_, err = runMacPresenceCmd(ctx, defaultMacPresenceCmdTimeout, defaultMacPresenceCmdWaitDelay, "echo", "ok")
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("expected context.Canceled, got %v", err)
+	}
+}
+
+func TestPresence_MacCmdTimeoutReapsProcess(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell script test")
+	}
+
+	t.Run("SIGTERM_reap", func(t *testing.T) {
+		binDir := t.TempDir()
+		slowScript := filepath.Join(binDir, "slow-probe")
+		if err := os.WriteFile(slowScript, []byte("#!/bin/sh\nexec /bin/sleep 10\n"), 0o755); err != nil {
+			t.Fatalf("write slow script: %v", err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+
+		start := time.Now()
+		_, err := runMacPresenceCmd(ctx, defaultMacPresenceCmdTimeout, defaultMacPresenceCmdWaitDelay, slowScript)
+		elapsed := time.Since(start)
+
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+		}
+		if elapsed > 2*time.Second {
+			t.Errorf("expected timed-out command to be reaped by SIGTERM before WaitDelay, took %v", elapsed)
+		}
+	})
+
+	t.Run("WaitDelay_reap_on_ignored_SIGTERM", func(t *testing.T) {
+		binDir := t.TempDir()
+		trapScript := filepath.Join(binDir, "trap-probe")
+		if err := os.WriteFile(trapScript, []byte("#!/bin/sh\ntrap '' TERM\nexec /bin/sleep 10\n"), 0o755); err != nil {
+			t.Fatalf("write trap script: %v", err)
+		}
+
+		start := time.Now()
+		_, err := runMacPresenceCmd(context.Background(), 50*time.Millisecond, 150*time.Millisecond, trapScript)
+		elapsed := time.Since(start)
+
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+		}
+		if elapsed > 2*time.Second {
+			t.Errorf("expected WaitDelay to reap SIGTERM-ignoring process promptly, took %v", elapsed)
+		}
+	})
+}
+
+func TestPresence_MacConsoleActiveFailsClosedOnProbeTimeout(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell script test")
+	}
+
+	binDir := t.TempDir()
+	fakeStat := filepath.Join(binDir, "stat")
+	if err := os.WriteFile(fakeStat, []byte("#!/bin/sh\nexec /bin/sleep 10\n"), 0o755); err != nil {
+		t.Fatalf("write fake stat: %v", err)
+	}
+
+	if isMacConsoleActiveWith(context.Background(), fakeStat, 50*time.Millisecond, defaultMacPresenceCmdWaitDelay) {
+		t.Errorf("expected isMacConsoleActiveWith=false (fail-closed) when probe times out")
+	}
+}
+
+func TestPresence_MacLidClosedFailsClosedOnProbeTimeout(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell script test")
+	}
+
+	binDir := t.TempDir()
+	fakeIOReg := filepath.Join(binDir, "ioreg")
+	if err := os.WriteFile(fakeIOReg, []byte("#!/bin/sh\nexec /bin/sleep 10\n"), 0o755); err != nil {
+		t.Fatalf("write fake ioreg: %v", err)
+	}
+
+	closed, err := isMacLidClosedWith(context.Background(), fakeIOReg, 50*time.Millisecond, defaultMacPresenceCmdWaitDelay)
+	if closed || !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("expected (false, context.DeadlineExceeded), got (%v, %v)", closed, err)
+	}
+}
+
+func TestPresence_MacConsoleActiveFailsClosedOnMissingProbe(t *testing.T) {
+	missingPath := filepath.Join(t.TempDir(), "nonexistent-stat")
+	if isMacConsoleActiveWith(context.Background(), missingPath, defaultMacPresenceCmdTimeout, defaultMacPresenceCmdWaitDelay) {
+		t.Errorf("expected isMacConsoleActiveWith=false (fail-closed) when probe binary is missing")
 	}
 }
