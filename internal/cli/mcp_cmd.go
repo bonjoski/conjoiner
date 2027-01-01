@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"strings"
 
@@ -17,6 +18,7 @@ import (
 	"github.com/bonjoski/conjoiner/pkg/mcp/guard"
 	"github.com/bonjoski/conjoiner/pkg/token"
 	"github.com/bonjoski/conjoiner/pkg/ux"
+	"github.com/bonjoski/kit/logging"
 )
 
 func runMCPShimCommand(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -33,6 +35,8 @@ func runMCPShimCommand(ctx context.Context, args []string, stdin io.Reader, stdo
 	serverIDFlag := shimCmd.String("server-id", "", "Logical MCP server ID for schema pin lookup (or set CONJOINER_MCP_SERVER_ID)")
 	enforcePinsFlag := shimCmd.Bool("enforce-schema-pins", false, "Fail closed if MCP schema pin manifest is missing")
 	targetCmdFlag := shimCmd.String("target-command", "", "Target command to execute (alternative to -- <command>)")
+	logFormatFlag := shimCmd.String("log-format", "json", "Structured log format on stderr (json|text)")
+	logLevelFlag := shimCmd.String("log-level", "info", "Structured log level (debug|info|warn|error)")
 	_ = shimCmd.Bool("stdin", false, "Read JSON-RPC from standard input")
 	asJSON := shimCmd.Bool("json", defaultJSONOutput(), "Emit structured JSON errors")
 	showWhy := shimCmd.Bool("why", false, "Show deep explanation on error")
@@ -42,6 +46,12 @@ func runMCPShimCommand(ctx context.Context, args []string, stdin io.Reader, stdo
 	if code, ok := parseConjoinerFlags(shimCmd, flagArgs, stdout, stderr, shimUsage, "CONJOINER_MCP_SHIM_FLAGS", "conjoiner mcp shim --help"); !ok {
 		return code
 	}
+
+	logger, logErr := newConjoinerMCPLogger(*logFormatFlag, *logLevelFlag, stderr)
+	if logErr != nil {
+		return renderUsageErr(stderr, "CONJOINER_MCP_SHIM_INVALID_LOG_FLAG", logErr.Error(), "conjoiner mcp shim --help", *asJSON, *showWhy)
+	}
+	slog.SetDefault(logger)
 
 	if len(targetArgs) == 0 {
 		if strings.TrimSpace(*targetCmdFlag) != "" {
@@ -84,15 +94,54 @@ func runMCPShimCommand(ctx context.Context, args []string, stdin io.Reader, stdo
 		if errors.Is(err, mcp.ErrMissingAuthorization) || errors.Is(err, mcp.ErrInvalidShimToken) || errors.Is(err, attenuation.ErrManifestRequired) || errors.Is(err, mcp.ErrInvalidPinConfig) {
 			return renderPolicyDeny(stderr, "CONJOINER_MCP_SHIM_AUTH_DENIED", fmt.Sprintf("Failed to initialize MCP shim: %v", err), "conjoiner explain mcp --why", "MCP shim enforces fail-closed TokenScope ∩ FlagScope attenuation, valid authorization, and optional schema-hash pins.", "mcp", *asJSON, *showWhy)
 		}
-		_, _ = fmt.Fprintf(stderr, "Failed to initialize MCP shim: %v\n", err)
+		logger.ErrorContext(ctx, "failed to initialize mcp shim", slog.String("error", err.Error()))
 		return ux.ExitGeneralErr
 	}
 
+	logger.InfoContext(ctx, "starting conjoiner mcp stdio shim", slog.String("target", cfg.TargetCommand))
 	if err := shim.Run(ctx, stdin, stdout, stderr); err != nil && !errors.Is(err, context.Canceled) {
-		_, _ = fmt.Fprintf(stderr, "MCP shim runtime error: %v\n", err)
+		logger.ErrorContext(ctx, "mcp shim runtime error", slog.String("error", err.Error()))
 		return ux.ExitGeneralErr
 	}
 	return ux.ExitOK
+}
+
+func newConjoinerMCPLogger(rawFormat, rawLevel string, stderr io.Writer) (*slog.Logger, error) {
+	if stderr == os.Stdout {
+		return nil, errors.New("refusing to bind MCP logger to stdout")
+	}
+	format := strings.ToLower(strings.TrimSpace(rawFormat))
+	if format != "json" && format != "text" {
+		return nil, fmt.Errorf("invalid --log-format %q (allowed: json, text)", rawFormat)
+	}
+	var lvl slog.Level
+	switch strings.ToLower(strings.TrimSpace(rawLevel)) {
+	case "debug":
+		lvl = slog.LevelDebug
+	case "info":
+		lvl = slog.LevelInfo
+	case "warn":
+		lvl = slog.LevelWarn
+	case "error":
+		lvl = slog.LevelError
+	default:
+		return nil, fmt.Errorf("invalid --log-level %q (allowed: debug, info, warn, error)", rawLevel)
+	}
+	if stderr == nil || stderr == os.Stderr {
+		if format == "json" {
+			return logging.NewStdioMCPLogger(lvl), nil
+		}
+		return logging.NewLogger(logging.Config{
+			Format: "text",
+			Level:  lvl,
+			Writer: os.Stderr,
+		}), nil
+	}
+	return logging.NewLogger(logging.Config{
+		Format: format,
+		Level:  lvl,
+		Writer: stderr,
+	}), nil
 }
 
 func splitDashDash(args []string) ([]string, []string) {

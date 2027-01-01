@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"strings"
@@ -131,11 +132,13 @@ func (s *HTTPTransportServer) Start() (string, error) {
 	s.listener = ln
 	s.actualAddr = actual
 	srv := s.httpServer
+	slog.Info("started loopback mcp http/sse server", slog.String("addr", actual))
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
 		defer s.doneOnce.Do(func() { close(s.done) })
 		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			slog.Error("loopback mcp http/sse server exited with error", slog.String("addr", actual), slog.String("error", err.Error()))
 			select {
 			case s.errCh <- err:
 			default:

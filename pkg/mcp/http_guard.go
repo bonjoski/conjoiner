@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/netip"
@@ -14,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+
+	"github.com/bonjoski/kit/redact"
 )
 
 var (
@@ -48,13 +51,28 @@ type LoopbackHTTPConfig struct {
 	MaxBodyBytes int64
 }
 
-// LoopbackHTTPGuard enforces RFC-2026-12-23-104 UNIT-04 HTTP/SSE MCP transport hardening:
+// LogValue redacts sensitive credential fields when logging LoopbackHTTPConfig.
+func (c LoopbackHTTPConfig) LogValue() slog.Value {
+	authAttr := slog.String("auth_token", "")
+	if c.AuthToken != "" {
+		authAttr = slog.Any("auth_token", redact.NewSecret(c.AuthToken))
+	}
+	return slog.GroupValue(
+		slog.String("listen_addr", c.ListenAddr),
+		slog.String("bound_host", c.BoundHost),
+		slog.Bool("enable_dcr", c.EnableDCR),
+		authAttr,
+	)
+}
+
+// LoopbackHTTPGuard enforces HTTP/SSE MCP transport hardening:
 //   - Rejects wildcard Access-Control-Allow-Origin: * unconditionally
 //   - Enforces exact loopback Host header match against bound host/port (blocking DNS rebinding)
 //   - Rejects non-empty Origin headers unless explicitly allowlisted
 //   - Disables unauthenticated Dynamic Client Registration (POST /register -> 403 Forbidden) by default
 type LoopbackHTTPGuard struct {
 	cfg            LoopbackHTTPConfig
+	authToken      redact.Secret[string]
 	mu             sync.RWMutex
 	boundHost      string
 	allowedHosts   map[string]struct{}
@@ -94,8 +112,12 @@ func NewLoopbackHTTPGuard(cfg LoopbackHTTPConfig) (*LoopbackHTTPGuard, error) {
 		cfg.MaxBodyBytes = defaultHTTPMaxBodyBytes
 	}
 
+	authToken := redact.NewSecret(cfg.AuthToken)
+	cfg.AuthToken = ""
+
 	return &LoopbackHTTPGuard{
 		cfg:            cfg,
+		authToken:      authToken,
 		boundHost:      boundNorm,
 		allowedHosts:   allowedHosts,
 		allowedOrigins: allowedOrigins,
@@ -148,8 +170,8 @@ func (g *LoopbackHTTPGuard) Middleware(next http.Handler) http.Handler {
 		}
 
 		// 5. Optional bearer token authentication for MCP endpoints.
-		if g.cfg.AuthToken != "" {
-			if !bearerTokenMatches(r.Header.Get("Authorization"), g.cfg.AuthToken) {
+		if !g.authToken.IsEmpty() {
+			if !bearerTokenMatches(r.Header.Get("Authorization"), g.authToken.Reveal()) {
 				writeMCPErrorJSON(w, http.StatusUnauthorized, "CONJOINER_MCP_UNAUTHORIZED", "valid bearer token required")
 				return
 			}

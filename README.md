@@ -112,6 +112,7 @@ CHILD_JSON=$(echo "$PARENT_JSON" | conjoiner token attenuate --parent - --reques
 DPOP_KEY_JSON=$(conjoiner dpop keygen --json)
 
 # 3. Proxy an MCP server with fail-closed TokenScope ∩ FlagScope attenuation
+# (accepts --log-format=json|text and --log-level=debug|info|warn|error, emitted strictly to stderr)
 conjoiner mcp shim --scope "tool:exec:read_file" --token "$CHILD_JSON" -- npx -y @modelcontextprotocol/server-filesystem ./src
 ```
 

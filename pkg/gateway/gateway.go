@@ -5,12 +5,14 @@ import (
 	"crypto/mldsa"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
 	"github.com/bonjoski/conjoiner/pkg/attenuation"
 	"github.com/bonjoski/conjoiner/pkg/ledger"
 	"github.com/bonjoski/conjoiner/pkg/token"
+	"github.com/bonjoski/kit/redact"
 )
 
 // ToolInvocationRequest represents the deterministic execution request.
@@ -35,6 +37,27 @@ type ToolInvocationResponse struct {
 	Headers        map[string]string           `json:"headers,omitempty"`
 	CorrelationJTI string                      `json:"correlation_jti,omitempty"`
 	Error          string                      `json:"error,omitempty"`
+}
+
+// LogValue redacts token, DPoP proof, and header values when logging ToolInvocationRequest via slog.
+func (r ToolInvocationRequest) LogValue() slog.Value {
+	tokAttr := slog.String("token", "")
+	if r.Token != "" {
+		tokAttr = slog.Any("token", redact.NewSecret(r.Token))
+	}
+	dpopAttr := slog.String("dpop_proof", "")
+	if r.DPoPProof != "" {
+		dpopAttr = slog.Any("dpop_proof", redact.NewSecret(r.DPoPProof))
+	}
+	return slog.GroupValue(
+		slog.String("tool", r.ToolName),
+		slog.String("action", r.Action),
+		slog.String("resource", r.Resource),
+		slog.String("session_id", r.SessionID),
+		slog.Int("header_count", len(r.Headers)),
+		tokAttr,
+		dpopAttr,
+	)
 }
 
 var (

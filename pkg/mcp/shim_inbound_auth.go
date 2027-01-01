@@ -152,7 +152,7 @@ func (s *TransportShim) checkToolDPoP(ctx context.Context, msgID json.RawMessage
 		})
 		return false
 	}
-	_, jwk, dpopErr := token.ValidateProofWithKeyResolver(callDPoP, MCPDPoPMethod, MCPDPoPURI(params.Name), s.cfg.Token, callNonce, s.dpopMaxSkew, s.dpopReplayCache, time.Now().UTC(), s.cfg.DPoPKeyResolver)
+	_, jwk, dpopErr := token.ValidateProofWithKeyResolver(callDPoP, MCPDPoPMethod, MCPDPoPURI(params.Name), s.shimToken.Reveal(), callNonce, s.dpopMaxSkew, s.dpopReplayCache, time.Now().UTC(), s.cfg.DPoPKeyResolver)
 	if dpopErr == nil && s.verifiedToken != nil && s.verifiedToken.CNF.JKT != "" && !s.verifiedToken.VerifyDPoPBinding(jwk.Thumbprint()) {
 		dpopErr = errors.New("DPoP key thumbprint does not match task token cnf.jkt binding")
 	}

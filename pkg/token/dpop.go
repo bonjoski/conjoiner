@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"time"
@@ -174,6 +175,18 @@ func (r *MemoryDPoPKeyRegistry) ResolveDPoPKey(kid string) (*mldsa.PublicKey, bo
 type DPoPKey struct {
 	PrivateKey *mldsa.PrivateKey
 	PublicKey  *mldsa.PublicKey
+}
+
+// LogValue redacts the ML-DSA-87 private key when logging DPoPKey via slog.
+func (k DPoPKey) LogValue() slog.Value {
+	privState := "<nil>"
+	if k.PrivateKey != nil {
+		privState = "[REDACTED]"
+	}
+	return slog.GroupValue(
+		slog.String("thumbprint", (&k).Thumbprint()),
+		slog.String("private_key", privState),
+	)
 }
 
 // GenerateDPoPKey generates a new ephemeral ML-DSA-87 DPoP keypair in memory.

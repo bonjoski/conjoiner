@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"github.com/bonjoski/conjoiner/pkg/containment"
 	"github.com/bonjoski/conjoiner/pkg/ledger"
 	"github.com/bonjoski/conjoiner/pkg/token"
+	"github.com/bonjoski/kit/redact"
 )
 
 const (
@@ -71,9 +73,24 @@ type Config struct {
 	EnforceSchemaPins       bool
 }
 
+// LogValue redacts the shim token when logging Config via slog.
+func (c Config) LogValue() slog.Value {
+	tokAttr := slog.String("token", "")
+	if c.Token != "" {
+		tokAttr = slog.Any("token", redact.NewSecret(c.Token))
+	}
+	return slog.GroupValue(
+		slog.String("target_command", c.TargetCommand),
+		slog.String("session_id", c.SessionID),
+		slog.String("server_id", c.ServerID),
+		tokAttr,
+	)
+}
+
 // TransportShim coordinates bidirectional streaming JSON-RPC inspection.
 type TransportShim struct {
 	cfg                   Config
+	shimToken             redact.Secret[string]
 	scopeSet              attenuation.ScopeSet
 	parentScopeSet        attenuation.ScopeSet
 	workflowManifest      *attenuation.WorkflowManifest
@@ -157,10 +174,11 @@ func NewTransportShim(cfg Config) (*TransportShim, error) {
 	}
 
 	rawScopes := resolveShimRawScopes(cfg.AllowedScopes)
-	cfg.Token = resolveShimTokenString(cfg.Token)
+	shimToken := redact.NewSecret(resolveShimTokenString(cfg.Token))
+	cfg.Token = ""
 	cfg.SessionID = resolveShimSessionID(cfg.SessionID)
 
-	scopeSet, verifiedToken, err := resolveShimScopeAndToken(cfg, rawScopes)
+	scopeSet, verifiedToken, err := resolveShimScopeAndToken(cfg, shimToken, rawScopes)
 	if err != nil {
 		return nil, err
 	}
@@ -219,6 +237,7 @@ func NewTransportShim(cfg Config) (*TransportShim, error) {
 
 	return &TransportShim{
 		cfg:                   cfg,
+		shimToken:             shimToken,
 		scopeSet:              scopeSet,
 		parentScopeSet:        parentScopeSet,
 		workflowManifest:      wm,
@@ -277,8 +296,8 @@ func resolveShimSessionID(sess string) string {
 	return activeSess
 }
 
-func resolveShimScopeAndToken(cfg Config, rawScopes []string) (attenuation.ScopeSet, *token.TaskToken, error) {
-	if cfg.Token == "" {
+func resolveShimScopeAndToken(cfg Config, shimToken redact.Secret[string], rawScopes []string) (attenuation.ScopeSet, *token.TaskToken, error) {
+	if shimToken.IsEmpty() {
 		// CNJ-03: Never default to allow-all wildcard "*" when neither AllowedScopes nor Token is configured
 		if len(rawScopes) == 0 {
 			return attenuation.ScopeSet{}, nil, ErrMissingAuthorization
@@ -301,7 +320,7 @@ func resolveShimScopeAndToken(cfg Config, rawScopes []string) (attenuation.Scope
 		return attenuation.ScopeSet{}, nil, fmt.Errorf("%w: ML-DSA-87 broker public key is required to verify token", ErrInvalidShimToken)
 	}
 
-	parsedTok, err := token.ParseAndVerifyToken(cfg.Token, pubKey, time.Now().UTC())
+	parsedTok, err := token.ParseAndVerifyToken(shimToken.Reveal(), pubKey, time.Now().UTC())
 	if err != nil {
 		return attenuation.ScopeSet{}, nil, fmt.Errorf("%w: %w", ErrInvalidShimToken, err)
 	}
