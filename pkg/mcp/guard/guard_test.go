@@ -179,7 +179,13 @@ func TestRegistryAuditor_AuditAndPurge(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	auditor := NewRegistryAuditor(nil, nil)
+	resolver := &mockResolver{
+		mapping: map[string][]net.IP{
+			"api.github.com":   {net.ParseIP("140.82.121.6")},
+			"remote.valid.com": {net.ParseIP("93.184.216.34")},
+		},
+	}
+	auditor := NewRegistryAuditor(nil, resolver)
 
 	// 1. Audit Phase
 	report, err := auditor.AuditManifest(context.Background(), manifestPath)

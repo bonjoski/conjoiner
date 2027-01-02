@@ -1,4 +1,4 @@
-# Conjoiner (`v0.7.0`)
+# Conjoiner (`v0.7.1`)
 
 > NIST SP 800-207A agentic IAM broker and deterministic tool gateway enforcing FIPS 204 ML-DSA-87 RFC 9449 DPoP proofs, SHA-512 digests, and monotonic scope attenuation.
 
@@ -9,7 +9,7 @@
 - **Ultra-Short Ephemeral TTL:** 30-second default lifetime with 60-second policy ceiling.
 - **Deterministic Policy Gateway & Canonical MCP Shim:** Executes allowlisted tools via `conjoiner gate exec` (alias `run`) and `conjoiner mcp shim` (`TokenScope ∩ FlagScope`).
 
-## Live CLI Usage (`v0.7.0`)
+## Live CLI Usage (`v0.7.1`)
 - `conjoiner token <issue|attenuate|verify|revoke>` (supports stdin `-` for `--parent`/`--token`, and `--all-sessions` on `revoke`).
 - `conjoiner agentpass <issue|attenuate|verify|mint-token|exec>` (supports stdin `-` for `--parent`/`--pass`, `--dry-run` & `-q`/`--raw` on `mint-token`).
 - `conjoiner dpop keygen`: Generate an ephemeral FIPS 204 ML-DSA-87 DPoP keypair.
