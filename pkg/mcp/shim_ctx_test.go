@@ -110,6 +110,8 @@ func TestTransportShimContextPropagation(t *testing.T) {
 
 	// Wait briefly for the frame to be processed, then cancel parentCtx and close pipe.
 	deadline := time.Now().Add(2 * time.Second)
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
 	for time.Now().Before(deadline) {
 		p.mu.Lock()
 		n := len(p.ctxs)
@@ -117,7 +119,7 @@ func TestTransportShimContextPropagation(t *testing.T) {
 		if n > 0 {
 			break
 		}
-		time.Sleep(10 * time.Millisecond)
+		<-ticker.C
 	}
 
 	cancel()
@@ -266,11 +268,13 @@ func TestTransportShimNonLIFOOverlappingRuns(t *testing.T) {
 	}()
 	// Wait until Run(A) is registered.
 	deadline := time.Now().Add(2 * time.Second)
+	tickerA := time.NewTicker(5 * time.Millisecond)
+	defer tickerA.Stop()
 	for time.Now().Before(deadline) {
 		if shim.lifecycleCtx().Value(k{}) == "runA" {
 			break
 		}
-		time.Sleep(5 * time.Millisecond)
+		<-tickerA.C
 	}
 
 	go func() {
@@ -278,11 +282,13 @@ func TestTransportShimNonLIFOOverlappingRuns(t *testing.T) {
 		doneB <- shim.Run(ctxB, prB, &outB, &errB)
 	}()
 	deadline = time.Now().Add(2 * time.Second)
+	tickerB := time.NewTicker(5 * time.Millisecond)
+	defer tickerB.Stop()
 	for time.Now().Before(deadline) {
 		if shim.lifecycleCtx().Value(k{}) == "runB" {
 			break
 		}
-		time.Sleep(5 * time.Millisecond)
+		<-tickerB.C
 	}
 
 	// Finish Run(A) FIRST (non-LIFO). Active runB must remain in lifecycleCtx().
